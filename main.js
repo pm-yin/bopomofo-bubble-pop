@@ -1,0 +1,1111 @@
+const canvas = document.querySelector("#canvas");
+const ctx = canvas.getContext("2d");
+
+// 黑底 GPU 彩墨層，放在泡泡 Canvas 後方。
+const inkFrame = document.createElement("iframe");
+inkFrame.src = "./ink-fluid.html";
+inkFrame.title = "彩色墨水流體層";
+inkFrame.setAttribute("aria-hidden", "true");
+Object.assign(inkFrame.style, {
+  position: "fixed",
+  inset: "0",
+  width: "100%",
+  height: "100%",
+  border: "0",
+  zIndex: "0",
+  pointerEvents: "none"
+});
+document.body.insertBefore(inkFrame, canvas);
+Object.assign(canvas.style, {
+  position: "fixed",
+  inset: "0",
+  zIndex: "1",
+  background: "transparent"
+});
+
+const balls = [];
+// 畫面預計覆蓋率達到這個比例就停止生成新泡泡（數字越小，越快停止、越快進入破裂階段）
+const stopFillRatio = 0.92;
+
+/*
+  泡泡輪廓沒有受擠壓的地方，會比 radius 再鼓出去一點
+  （看起來比較飽滿柔軟），實際畫出來最大會到
+  radius * plushBulge。任何「讓泡泡留在畫面內」的邊界檢查
+  都要用這個鼓起後的半徑，不然邊緣會被螢幕邊框切掉一截。
+*/
+const plushBulge = 1.085;
+
+// ============================================
+// 泡泡「生成速度」在這裡調整：
+// 數字越小，生成間隔越短，泡泡出現得越快；
+// 數字越大，生成間隔越長，泡泡出現得越慢。
+// 單位是秒（每隔多久嘗試生成一顆新泡泡）。
+// ============================================
+const spawnInterval = 0.11;
+
+let width = 0;
+let height = 0;
+let lastTime = performance.now();
+let spawnTimer = 0;
+let stopped = false;
+
+// 先把整個畫面填到很密，再允許任何泡泡破裂。
+const denseHoldDuration = 0.5; // 畫面密集維持這麼久後，才會觸發破裂序列（數字越小，越快開始破裂）。
+const burstSequenceDuration = 2; // 破裂序列總長度，越長越慢慢破裂。
+let denseHoldTimer = 0; // 畫面密集維持計時器，累積時間到達 denseHoldDuration 後，才會觸發破裂序列。
+let burstArmed = false;
+let burstSequenceTime = 0; // 破裂序列已經開始後，累積計時用。
+
+let failedSpawnAttempts = 0;
+const maxFailedAttempts = 20; // 連續嘗試生成失敗超過這個數量，就停止生成新泡泡。
+
+const colors = [
+  "#A99BEF", // 霧紫
+  "#C7B8F5", // 淡薰衣草
+  "#E7B7D4", // 灰粉
+  "#F2C7D9", // 淡粉
+  "#A9CBE8", // 霧藍
+  "#B8DDE0", // 淡青
+  "#D4C5E8", // 淡紫灰
+  "#E8D6C1"  // 奶茶色
+];
+
+const bopomofo = [
+  "ㄅ", "ㄆ", "ㄇ", "ㄈ",
+  "ㄉ", "ㄊ", "ㄋ", "ㄌ",
+  "ㄍ", "ㄎ", "ㄏ",
+  "ㄐ", "ㄑ", "ㄒ",
+  "ㄓ", "ㄔ", "ㄕ", "ㄖ",
+  "ㄗ", "ㄘ", "ㄙ",
+  "ㄧ", "ㄨ", "ㄩ",
+  "ㄚ", "ㄛ", "ㄜ", "ㄝ",
+  "ㄞ", "ㄟ", "ㄠ", "ㄡ",
+  "ㄢ", "ㄣ", "ㄤ", "ㄥ", "ㄦ"
+];
+
+function random(min, max) {
+  return Math.random() * (max - min) + min;
+}
+
+function resize() {
+  const pixelRatio = Math.min(
+    window.devicePixelRatio || 1,
+    2
+  );
+
+  width = window.innerWidth;
+  height = window.innerHeight;
+
+  canvas.width = width * pixelRatio;
+  canvas.height = height * pixelRatio;
+
+  canvas.style.width = `${width}px`;
+  canvas.style.height = `${height}px`;
+
+  ctx.setTransform(
+    pixelRatio,
+    0,
+    0,
+    pixelRatio,
+    0,
+    0
+  );
+
+  for (const ball of balls) {
+    const edgeRadius = ball.radius * plushBulge;
+    ball.x = Math.max(
+      edgeRadius,
+      Math.min(width - edgeRadius, ball.x)
+    );
+
+    ball.y = Math.max(
+      edgeRadius,
+      Math.min(height - edgeRadius, ball.y)
+    );
+  }
+}
+
+window.addEventListener("resize", resize);
+resize();
+
+class Ball {
+  constructor(x, y, targetRadius) {
+    this.x = x;
+    this.y = y;
+
+    // 出生時很小
+    this.radius = 1;
+
+    // 每顆球的固定最終尺寸
+    this.targetRadius = targetRadius;
+
+    // 以時間曲線控制成長：前段快速、接近完成時自然減速。
+    this.growthAge = 0;
+    this.growthDuration = random(0.48, 0.92);
+
+    // 沒有重力，只有緩慢漂浮
+    this.vx = random(-0.8, 0.8);
+    this.vy = random(-0.8, 0.8);
+    this.floatPhase = random(0, Math.PI * 2);
+    this.floatFrequency = random(0.55, 0.95); 
+
+    this.color = colors[Math.floor(Math.random() * colors.length)];
+
+    // 一顆泡泡可以同時被多顆泡泡擠壓
+    this.contacts = [];
+
+    this.pressure = 0;
+    this.stress = 0;
+    this.ruptureThreshold = random(1.0, 1.45);
+    this.ruptured = false;
+    this.ruptureAge = 0;
+    this.inkSent = false;
+    this.crackAngle = random(0, Math.PI * 2);
+    this.ruptureAt = Infinity;
+
+    // 每顆泡泡的柔軟度稍微不同
+    this.softness = random(0.9, 1.12);
+
+    // 每顆泡泡隨機選一個注音
+    this.symbol =
+      bopomofo[
+        Math.floor(
+          Math.random() *
+          bopomofo.length
+        )
+      ];
+
+    this.rotation =
+      random(
+        -0.12,
+        0.12
+      );
+  }
+
+  addContact(angle, amount, flatDistance) {
+    this.contacts.push({
+      angle,
+      amount: Math.min(
+        amount * this.softness,
+        0.34
+      ),
+      flatDistance
+    });
+  }
+
+  update(deltaTime) {
+  if (this.ruptured) {
+    this.ruptureAge += deltaTime;
+    if (!this.inkSent && this.ruptureAge > 0.075) this.sendInk();
+    return;
+  }
+  // Ease-out quart：快速膨脹後逐漸減速，抵達尺寸時速度自然歸零。
+  if (this.growthAge < this.growthDuration) {
+    this.growthAge = Math.min(
+      this.growthDuration,
+      this.growthAge + deltaTime
+    );
+
+    const progress = this.growthAge / this.growthDuration;
+    const eased = 1 - Math.pow(1 - progress, 4);
+    this.radius = 1 + (this.targetRadius - 1) * eased;
+  } else {
+    this.radius = this.targetRadius;
+  }
+
+  /*
+    使用共享的緩慢水流場。
+    鄰近泡泡會往相似方向漂，因此黏住後會整群移動，
+    碰撞約束仍會把它們維持在一起。
+  */
+  const time = performance.now() * 0.001;
+  const sharedX = Math.sin(time * 0.38 + this.y * 0.0042) * 5.1;
+  const sharedY = Math.cos(time * 0.31 + this.x * 0.0035) * 4.15 - 0.42;
+  const personalX = Math.sin(time * this.floatFrequency + this.floatPhase) * 0.75;
+  const personalY = Math.cos(time * this.floatFrequency * 0.73 + this.floatPhase) * 0.5;
+
+  this.x += (sharedX + personalX) * deltaTime;
+  this.y += (sharedY + personalY) * deltaTime;
+
+  // 接觸左側
+  if (this.x - this.radius < 0) {
+    this.x = this.radius;
+
+    this.addContact(
+      Math.PI,
+      0.07
+    );
+  }
+
+  // 接觸右側
+  if (this.x + this.radius > width) {
+    this.x = width - this.radius;
+
+    this.addContact(
+      0,
+      0.07
+    );
+  }
+
+  // 接觸上方
+  if (this.y - this.radius < 0) {
+    this.y = this.radius;
+
+    this.addContact(
+      -Math.PI / 2,
+      0.07
+    );
+  }
+
+  // 接觸下方
+  if (this.y + this.radius > height) {
+    this.y = height - this.radius;
+
+    this.addContact(
+      Math.PI / 2,
+      0.07
+    );
+  }
+}
+
+  updateStress(deltaTime) {
+    if (this.ruptured) return;
+    this.pressure = this.contacts.reduce((sum, contact) => sum + contact.amount, 0);
+
+    // 畫面尚未達到整體高密度時，只記錄壓力，不累積破裂值。
+    if (!burstArmed) {
+      this.stress = Math.max(0, this.stress - deltaTime * 0.7);
+      return;
+    }
+
+    // 解鎖後依照全場排程破裂。鄰居先消失也不會取消，確保最後全部化成墨。
+    const warningStart = this.ruptureAt - 1.25;
+    this.stress = this.ruptureThreshold * Math.max(
+      0,
+      Math.min(1, (burstSequenceTime - warningStart) / 1.25)
+    );
+
+    if (burstSequenceTime >= this.ruptureAt) this.rupture();
+  }
+
+  rupture() {
+    if (this.ruptured) return;
+    this.ruptured = true;
+    this.ruptureAge = 0;
+  }
+
+  sendInk() {
+    if (this.inkSent) return;
+    this.inkSent = true;
+    inkFrame.contentWindow?.postMessage({
+      type: "bopomofo-burst",
+      x: this.x / width,
+      y: this.y / height,
+      color: this.color,
+      radius: this.radius / Math.min(width, height),
+      pressure: Math.min(1.5, this.pressure)
+    }, "*");
+  }
+
+  draw() {
+    if (this.ruptured && this.ruptureAge > 0.24) return;
+    ctx.save();
+    ctx.translate(this.x, this.y);
+
+    if (!this.ruptured) {
+      const warning = Math.min(1, this.stress / this.ruptureThreshold);
+      const pulse = 1 + warning * 0.026 * Math.sin(performance.now() * 0.042);
+      ctx.scale(pulse, pulse);
+    } else {
+      const t = Math.min(1, this.ruptureAge / 0.24);
+      ctx.globalAlpha = Math.pow(1 - t, 1.8);
+      ctx.scale(1 + t * 0.34, 1 + t * 0.25);
+    }
+
+    const gradient =
+      ctx.createRadialGradient(
+        -this.radius * 0.25,
+        -this.radius * 0.3,
+        this.radius * 0.04,
+        0,
+        0,
+        this.radius
+      );
+
+    /*
+      半透明肥皂膜：中心透光、邊緣顏色較濃，整體看得到自己的顏色。
+      這裡不做很亮的高光了——真正的鏡面反光交給下面
+      獨立的高光光點來畫，這裡只負責整體的柔和打底。
+    */
+    gradient.addColorStop(0, "rgba(255,255,255,0.3)");
+    gradient.addColorStop(0.12, "rgba(255,255,255,0.12)");
+    gradient.addColorStop(0.30, hexToRgba(this.color, 0.4));
+    gradient.addColorStop(0.72, hexToRgba(this.color, 0.3));
+    gradient.addColorStop(1, hexToRgba(this.color, 0.62));
+
+    /*
+      使用大量控制點建立泡泡輪廓。
+
+      每個接觸點都只會影響附近的輪廓，
+      所以一顆泡泡可以同時被多顆泡泡擠壓。
+    */
+    const pointCount = 64;
+    const points = [];
+
+    for (
+      let i = 0;
+      i < pointCount;
+      i++
+    ) {
+      const angle =
+        i / pointCount *
+        Math.PI * 2;
+
+      let scale = plushBulge;
+
+      /*
+        每個接觸面都是一道「牆」：
+        面向接觸方向的那一側，半徑不能超過牆的位置。
+
+        直接取所有牆和圓形本身半徑的最小值，
+        等同於把圓形拿去和每一片牆的半平面做交集，
+        結果自然就是像肥皂泡泡群那樣、邊界平直的多邊形，
+        不會因為多個接觸面疊加而產生波浪紋，
+        也不會有牆的影響範圍蓋過整顆泡泡的問題。
+      */
+      for (const contact of this.contacts) {
+        const difference = Math.atan2(
+          Math.sin(
+            angle - contact.angle
+          ),
+          Math.cos(
+            angle - contact.angle
+          )
+        );
+
+        const cosDifference = Math.cos(difference);
+
+        // 背向這片牆的角度不受影響（cos<=0 代表牆在背後）
+        if (cosDifference <= 0.05) continue;
+
+        const flatRadius =
+          contact.flatDistance /
+          cosDifference;
+
+        const flatScale =
+          flatRadius / this.radius;
+
+        scale = Math.min(scale, flatScale);
+      }
+
+      // 避免被壓得過薄或反轉
+      scale = Math.max(
+        0.55,
+        scale
+      );
+
+      points.push({
+        x:
+          Math.cos(angle) *
+          this.radius *
+          scale,
+
+        y:
+          Math.sin(angle) *
+          this.radius *
+          scale
+      });
+    }
+
+    /*
+      使用 quadraticCurveTo 將控制點
+      連接成平滑的柔軟輪廓。
+    */
+    ctx.beginPath();
+
+    const first = points[0];
+
+    const last =
+      points[points.length - 1];
+
+    ctx.moveTo(
+      (last.x + first.x) / 2,
+      (last.y + first.y) / 2
+    );
+
+    for (
+      let i = 0;
+      i < points.length;
+      i++
+    ) {
+      const current = points[i];
+
+      const next =
+        points[
+          (i + 1) % points.length
+        ];
+
+      ctx.quadraticCurveTo(
+        current.x,
+        current.y,
+        (
+          current.x +
+          next.x
+        ) / 2,
+        (
+          current.y +
+          next.y
+        ) / 2
+      );
+    }
+
+    ctx.closePath();
+
+    ctx.fillStyle = gradient;
+    ctx.fill();
+
+    /*
+      肥皂膜本身會因為薄膜厚度不同，反射出淡淡的彩虹油光，
+      而不是單一顏色。這裡疊一層緩慢旋轉的彩虹漸層，
+      用 soft-light 混合模式輕輕蓋在泡泡內部，
+      讓裡面多一點顏色變化，同時保持柔和、不搶過泡泡本身的顏色。
+
+      沿用同一條擠壓過的輪廓路徑，所以彩虹只會蓋在泡泡形狀內。
+    */
+    if (!this.ruptured) {
+      const swirlAngle =
+        this.rotation +
+        performance.now() * 0.00015;
+
+      const swirl = ctx.createConicGradient(
+        swirlAngle,
+        -this.radius * 0.1,
+        -this.radius * 0.15
+      );
+
+      swirl.addColorStop(0, "rgba(255,182,222,0.28)");
+      swirl.addColorStop(0.18, "rgba(182,206,255,0.24)");
+      swirl.addColorStop(0.38, "rgba(164,255,232,0.22)");
+      swirl.addColorStop(0.58, "rgba(255,238,168,0.22)");
+      swirl.addColorStop(0.78, "rgba(255,176,214,0.24)");
+      swirl.addColorStop(1, "rgba(255,182,222,0.28)");
+
+      ctx.save();
+      ctx.globalCompositeOperation = "soft-light";
+      ctx.fillStyle = swirl;
+      ctx.fill();
+      ctx.restore();
+    }
+
+    // 虹彩薄膜亮邊，沿用同一條受擠壓輪廓。
+    const rimGradient = ctx.createLinearGradient(
+      -this.radius,
+      -this.radius,
+      this.radius,
+      this.radius
+    );
+    rimGradient.addColorStop(0, "rgba(126,238,255,0.62)");
+    rimGradient.addColorStop(0.32, "rgba(255,255,255,0.52)");
+    rimGradient.addColorStop(0.62, "rgba(255,126,224,0.48)");
+    rimGradient.addColorStop(1, hexToRgba(this.color, 0.56));
+    ctx.strokeStyle = rimGradient;
+    ctx.lineWidth = Math.max(1, this.radius * 0.032);
+    ctx.stroke();
+
+    /*
+      真實肥皂泡泡的高光不是一大片柔光，而是一兩點
+      很小、很清楚的鏡面反光（環境光源在薄膜上的反射）。
+
+      主高光：小、亮、邊緣清楚，稍微拉長模擬鏡面反射的形狀。
+      次高光：更小、更淡、放在另一側，模擬薄膜內外兩層反射。
+    */
+    if (!this.ruptured) {
+      const mainHighlightX = -this.radius * 0.34;
+      const mainHighlightY = -this.radius * 0.4;
+      const mainHighlightR = this.radius * 0.16;
+
+      /*
+        先做 translate/rotate/scale，再用「已經在原點」的座標
+        建立漸層——漸層座標是用「填色當下」的座標系統計算的，
+        如果在變形前就用世界座標建立漸層，填色時會被那組
+        變形再套用一次，高光的位置就會跑掉。
+      */
+      ctx.save();
+      ctx.translate(mainHighlightX, mainHighlightY);
+      ctx.rotate(-0.5);
+      ctx.scale(1, 0.68);
+
+      const mainHighlight = ctx.createRadialGradient(
+        0, 0, 0,
+        0, 0, mainHighlightR
+      );
+      mainHighlight.addColorStop(0, "rgba(255,255,255,0.95)");
+      mainHighlight.addColorStop(0.45, "rgba(255,255,255,0.5)");
+      mainHighlight.addColorStop(1, "rgba(255,255,255,0)");
+
+      ctx.fillStyle = mainHighlight;
+      ctx.beginPath();
+      ctx.arc(0, 0, mainHighlightR, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+
+      const secondHighlightX = this.radius * 0.38;
+      const secondHighlightY = this.radius * 0.46;
+      const secondHighlightR = this.radius * 0.07;
+
+      const secondHighlight = ctx.createRadialGradient(
+        secondHighlightX, secondHighlightY, 0,
+        secondHighlightX, secondHighlightY, secondHighlightR
+      );
+      secondHighlight.addColorStop(0, "rgba(255,255,255,0.5)");
+      secondHighlight.addColorStop(1, "rgba(255,255,255,0)");
+
+      ctx.fillStyle = secondHighlight;
+      ctx.beginPath();
+      ctx.arc(secondHighlightX, secondHighlightY, secondHighlightR, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    if (!this.ruptured) {
+      const warning = Math.min(1, this.stress / this.ruptureThreshold);
+      if (warning > 0.72) {
+        const alpha = (warning - 0.72) / 0.28;
+        const a = this.crackAngle;
+        ctx.save();
+        ctx.globalCompositeOperation = "screen";
+        ctx.globalAlpha = alpha * 0.68;
+        ctx.strokeStyle = "rgba(255,255,255,0.92)";
+        ctx.lineWidth = Math.max(0.8, this.radius * 0.018);
+        ctx.beginPath();
+        ctx.moveTo(Math.cos(a) * this.radius * 0.18, Math.sin(a) * this.radius * 0.18);
+        ctx.lineTo(Math.cos(a) * this.radius * 0.43, Math.sin(a) * this.radius * 0.43);
+        ctx.lineTo(Math.cos(a + 0.25) * this.radius * 0.68, Math.sin(a + 0.25) * this.radius * 0.68);
+        ctx.stroke();
+        ctx.restore();
+      }
+    }
+
+    /*
+      先保留原本柔軟泡泡外形，
+      再把注音放進泡泡內部。
+    */
+    ctx.save();
+
+    ctx.rotate(this.rotation);
+
+    ctx.font = `
+      700
+      ${this.radius * 1.15}px
+      "Noto Sans TC",
+      "Microsoft JhengHei",
+      sans-serif
+    `;
+
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+
+    ctx.fillStyle =
+      "rgba(255, 255, 255, 0.72)";
+
+    ctx.shadowColor =
+      "rgba(255, 255, 255, 0.35)";
+
+    ctx.shadowBlur =
+      this.radius * 0.12;
+
+    ctx.fillText(
+      this.symbol,
+      0,
+      this.radius * 0.04
+    );
+
+    ctx.restore();
+
+    // 沒有外框線
+    ctx.restore();
+  }
+}
+
+function armBurstSequence() {
+  // 當下受壓越重的泡泡越早破；其餘平均分散在整段演出時間內。
+  const waiting = balls
+    .filter(ball => !ball.ruptured)
+    .map(ball => {
+      ball.pressure = ball.contacts.reduce((sum, contact) => sum + contact.amount, 0);
+      return ball;
+    })
+    .sort((a, b) => b.pressure - a.pressure);
+
+  const lastIndex = Math.max(1, waiting.length - 1);
+  waiting.forEach((ball, index) => {
+    const progress = index / lastIndex;
+    const wave = Math.sin(ball.x / Math.max(1, width) * Math.PI) * 0.35;
+    ball.ruptureAt = Math.max(
+      0.15,
+      progress * burstSequenceDuration + wave + random(-0.2, 0.28)
+    );
+  });
+}
+
+function darkenColor(hex, amount) {
+  const value =
+    parseInt(hex.slice(1), 16);
+
+  const r =
+    (value >> 16) & 255;
+
+  const g =
+    (value >> 8) & 255;
+
+  const b =
+    value & 255;
+
+  return `rgb(
+    ${Math.round(r * amount)},
+    ${Math.round(g * amount)},
+    ${Math.round(b * amount)}
+  )`;
+}
+
+function hexToRgba(hex, alpha) {
+  const value = parseInt(hex.slice(1), 16);
+  const r = (value >> 16) & 255;
+  const g = (value >> 8) & 255;
+  const b = value & 255;
+  return `rgba(${r}, ${g}, ${b}, ${alpha})`;
+}
+
+// 尋找相對空曠的生成位置
+function findSpawnPosition(
+  targetRadius
+) {
+  let bestPosition = null;
+  let bestClearance = -Infinity;
+
+  for (
+    let attempt = 0;
+    attempt < 35;
+    attempt++
+  ) {
+    const x = random(
+      targetRadius,
+      width - targetRadius
+    );
+
+    const y = random(
+      targetRadius,
+      height - targetRadius
+    );
+
+    let clearance = Infinity;
+
+    for (const ball of balls) {
+      if (ball.ruptured) continue;
+      const distance = Math.hypot(
+        x - ball.x,
+        y - ball.y
+      );
+
+      clearance = Math.min(
+        clearance,
+        distance - ball.radius
+      );
+    }
+
+    if (
+      clearance >
+      bestClearance
+    ) {
+      bestClearance = clearance;
+      bestPosition = { x, y };
+    }
+  }
+
+  // 沒有足夠空間就暫停本次生成
+  if (bestClearance < 0.5) {
+    return null;
+  }
+
+  return bestPosition;
+}
+
+// 計算所有泡泡長到最終尺寸後的預計面積
+function getProjectedFillRatio() {
+  let totalArea = 0;
+
+  for (const ball of balls) {
+    if (ball.ruptured) continue;
+    totalArea +=
+      Math.PI *
+      ball.targetRadius *
+      ball.targetRadius;
+  }
+
+  return (
+    totalArea /
+    (width * height)
+  );
+}
+
+function spawnBall() {
+  if (stopped) return;
+
+  const fillRatio =
+    getProjectedFillRatio();
+
+  /*
+    畫面達到一定密度後，
+    永久停止生成新泡泡。
+  */
+  if (fillRatio >= stopFillRatio) {
+    stopped = true;
+
+    console.log(
+      "畫面密度已達標，停止生成泡泡。",
+      fillRatio
+    );
+
+    return;
+  }
+
+  // 每顆泡泡的最終大小隨機
+ let targetRadius;
+
+if (fillRatio < 0.72) {
+  targetRadius = random(28, 78);
+} else if (fillRatio < 1.05) {
+  targetRadius = random(16, 46);
+} else {
+  targetRadius = random(7, 24);
+}
+
+  const position =
+    findSpawnPosition(
+      targetRadius
+    );
+
+  if (!position) {
+    failedSpawnAttempts++;
+
+    if (
+      failedSpawnAttempts >=
+      maxFailedAttempts
+    ) {
+      stopped = true;
+
+      console.log(
+        "畫面已滿，停止生成泡泡。"
+      );
+    }
+
+    return;
+  }
+
+  balls.push(
+    new Ball(
+      position.x,
+      position.y,
+      targetRadius
+    )
+  );
+
+  failedSpawnAttempts = 0;
+}
+
+function solveCollisions() {
+  /*
+    這裡不再模擬彈跳碰撞。
+
+    兩顆泡泡靠近後，會緩慢移向固定的
+    接觸距離，形成黏在一起的效果。
+  */
+  for (
+    let iteration = 0;
+    iteration < 5;
+    iteration++
+  ) {
+    for (
+      let i = 0;
+      i < balls.length;
+      i++
+    ) {
+      for (
+        let j = i + 1;
+        j < balls.length;
+        j++
+      ) {
+        const a = balls[i];
+        const b = balls[j];
+        if (a.ruptured || b.ruptured) continue;
+
+        let dx = b.x - a.x;
+        let dy = b.y - a.y;
+
+        let distance = Math.hypot(
+          dx,
+          dy
+        );
+
+        if (distance === 0) {
+          const randomAngle =
+            random(
+              0,
+              Math.PI * 2
+            );
+
+          dx = Math.cos(randomAngle);
+          dy = Math.sin(randomAngle);
+          distance = 1;
+        }
+
+        const minimumDistance =
+          a.radius + b.radius;
+
+        const overlap =
+          minimumDistance -
+          distance;
+
+        /*
+          還差7px就視為已經碰到。
+
+          這會讓泡泡在接近時主動吸附，
+          不需要真的撞進彼此才產生反應。
+        */
+        if (overlap > -7) {
+          const nx = dx / distance;
+          const ny = dy / distance;
+
+          /*
+            允許約10%的柔軟壓縮，
+            讓兩顆泡泡形成貼合面。
+          */
+          const allowedCompression =
+            Math.min(
+              a.radius,
+              b.radius
+            ) * 0.14;
+
+          const targetDistance =
+            minimumDistance -
+            allowedCompression;
+
+          const distanceError =
+            distance -
+            targetDistance;
+
+          /*
+            每幀只修正一小部分距離。
+
+            因此泡泡會慢慢黏合，
+            而不是突然互相推開。
+          */
+          const correction =
+            distanceError * 0.065;
+
+          a.x +=
+            nx *
+            correction *
+            0.5;
+
+          a.y +=
+            ny *
+            correction *
+            0.5;
+
+          b.x -=
+            nx *
+            correction *
+            0.5;
+
+          b.y -=
+            ny *
+            correction *
+            0.5;
+
+          // 不加入任何反彈速度
+          a.vx = 0;
+          a.vy = 0;
+          b.vx = 0;
+          b.vy = 0;
+
+          /*
+            接觸方向只在第一次迴圈記錄，
+            避免同一個凹痕被重複疊加。
+          */
+          if (iteration === 0) {
+            const pressure =
+              Math.min(
+                0.17,
+                Math.max(
+                  0.055,
+                  overlap /
+                  Math.max(
+                    1,
+                    Math.min(
+                      a.radius,
+                      b.radius
+                    )
+                  ) *
+                  0.34
+                )
+              );
+
+            const contactAngle =
+              Math.atan2(
+                ny,
+                nx
+              );
+
+            /*
+              接觸面拉直成一條直線，而不是兩顆泡泡
+              各自維持圓弧、互相交疊出雙重弧線。
+
+              flatDistance 是「泡泡中心到貼合面」的距離，
+              兩顆泡泡的 flatDistance 相加剛好等於 targetDistance
+              （兩球穩定貼合時該有的中心距離），所以兩邊拉出來的
+              線會重合成同一條，而不是各自獨立的圓弧。
+
+              這裡刻意用 targetDistance 而不是上面算好的 distance：
+              distance 在兩顆泡泡幾乎重疊（distance === 0）時，
+              前面會被硬改成 1 這個假值，只是為了避免除以零，
+              並不是真正的物理距離。如果拿它來算 flatDistance，
+              會讓貼合面幾乎貼在泡泡中心，導致泡泡被整片削掉一半。
+              targetDistance 只由兩顆泡泡的半徑決定，不會有這個問題。
+            */
+            const flatDistanceA =
+              targetDistance *
+              (a.radius / (a.radius + b.radius));
+
+            const flatDistanceB =
+              targetDistance *
+              (b.radius / (a.radius + b.radius));
+
+            a.addContact(
+              contactAngle,
+              pressure,
+              flatDistanceA
+            );
+
+            b.addContact(
+              contactAngle +
+              Math.PI,
+              pressure,
+              flatDistanceB
+            );
+          }
+        }
+      }
+    }
+  }
+}
+
+function keepBallsInsideScreen() {
+  for (const ball of balls) {
+    if (ball.ruptured) continue;
+    const edgeRadius = ball.radius * plushBulge;
+    ball.x = Math.max(
+      edgeRadius,
+      Math.min(
+        width - edgeRadius,
+        ball.x
+      )
+    );
+
+    ball.y = Math.max(
+      edgeRadius,
+      Math.min(
+        height - edgeRadius,
+        ball.y
+      )
+    );
+  }
+}
+
+function drawBackground() {
+  ctx.clearRect(0, 0, width, height);
+}
+
+function animate(currentTime) {
+  const deltaTime = Math.min(
+    (
+      currentTime -
+      lastTime
+    ) / 1000,
+    0.033
+  );
+
+  lastTime = currentTime;
+  spawnTimer += deltaTime;
+
+  // 持續生成，直到密度達到設定值（生成速度看上面的 spawnInterval）
+  if (
+    !stopped &&
+    spawnTimer >= spawnInterval
+  ) {
+    spawnBall();
+    spawnTimer = 0;
+  }
+
+  /*
+    每一幀先清除舊接觸點，
+    再根據目前碰撞重新計算形狀。
+  */
+  for (const ball of balls) {
+    ball.contacts.length = 0;
+    ball.update(deltaTime);
+  }
+
+  solveCollisions();
+  keepBallsInsideScreen();
+
+  /*
+    必須同時符合：
+    1. 已經停止生成新泡泡。
+    2. 預計填充率達到高密度門檻。
+    3. 密集畫面維持一段時間。
+
+    因此不會在畫面仍稀疏時提早破裂。
+  */
+  if (!burstArmed) {
+  /*
+    只要泡泡已經停止生成，
+    就開始計算滿版停留時間。
+  */
+  if (stopped) {
+    denseHoldTimer += deltaTime;
+
+    if (
+      denseHoldTimer >=
+      denseHoldDuration
+    ) {
+      burstArmed = true;
+      burstSequenceTime = 0;
+
+      // 安排所有泡泡逐顆破裂
+      armBurstSequence();
+    }
+  } else {
+    denseHoldTimer = 0;
+  }
+}
+
+  if (burstArmed) burstSequenceTime += deltaTime;
+
+  for (const ball of balls) ball.updateStress(deltaTime);
+
+  for (let i = balls.length - 1; i >= 0; i--) {
+    if (balls[i].ruptured && balls[i].ruptureAge > 0.24) balls.splice(i, 1);
+  }
+
+  drawBackground();
+
+  for (const ball of balls) {
+    ball.draw();
+  }
+
+  requestAnimationFrame(
+    animate
+  );
+}
+
+requestAnimationFrame(animate);

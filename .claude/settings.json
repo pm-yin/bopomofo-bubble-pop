@@ -1,0 +1,11 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(node -e ' *)",
+      "Bash(rm -f edge_*.png pretty_*.png)",
+      "Bash(rm -f highlight_*.png)",
+      "Bash(git init *)",
+      "Bash(git add *)"
+    ]
+  }
+}

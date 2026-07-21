@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no" />
+  <title>墨生萬象 — GPU Fluid</title>
+  <style>
+    *{box-sizing:border-box}html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#030407}canvas{display:block;width:100%;height:100%;cursor:none;touch-action:none}#hidden-ui{display:none}
+  </style>
+</head>
+<body>
+  <div id="hidden-ui" aria-hidden="true">
+    <div id="hint"></div>
+    <div id="inks"><button class="ink" data-ink="cycle"></button><button class="ink" data-ink="sumi"></button></div>
+    <button id="autoBtn" aria-pressed="true"></button><button id="washBtn"></button>
+  </div>
+  <script src="./three.min.js"></script>
+  <script src="./manus-fluid.js?v=black-water-1"></script>
+  <script>
+    setTimeout(() => {
+      if (document.querySelector('canvas')) return;
+      const c=document.createElement('canvas'),x=c.getContext('2d'),dots=[],base=document.createElement('canvas'),bx=base.getContext('2d');document.body.appendChild(c);
+      const pts=[[.24,.34,.94],[.32,.42,.58],[.19,.55,.24],[.42,.67,.86],[.48,.57,.52],[.55,.72,.20],[.68,.36,.90],[.75,.45,.48],[.82,.32,.18],[.72,.68,.82],[.82,.75,.44],[.58,.27,.16]];
+      const edges=[[0,1,.8],[0,2,.55],[1,9,.45],[3,4,.85],[3,5,.72],[3,9,.56],[4,5,.7],[6,7,.92],[6,8,.48],[7,8,.7],[9,10,.6],[10,11,.5]];
+      function rebuild(){c.width=base.width=innerWidth;c.height=base.height=innerHeight;bx.clearRect(0,0,base.width,base.height);edges.forEach(([a,b,w],j)=>{const A=pts[a],B=pts[b],x1=A[0]*innerWidth,y1=A[1]*innerHeight,x2=B[0]*innerWidth,y2=B[1]*innerHeight,mx=(x1+x2)/2,my=(y1+y2)/2,dx=x2-x1,dy=y2-y1,l=Math.hypot(dx,dy)||1;for(let k=0;k<13;k++){bx.beginPath();bx.moveTo(x1,y1);bx.quadraticCurveTo(mx-dy/l*((j%2?1:-1)*35+(k-6)*5),my+dx/l*((j%2?1:-1)*35+(k-6)*5),x2,y2);bx.strokeStyle=`rgba(20,19,17,${.018+w*.028})`;bx.lineWidth=7+w*17;bx.stroke()}});pts.forEach(([px,py,w])=>{for(let k=0;k<24;k++){const ox=(Math.random()-.5)*52,oy=(Math.random()-.5)*52,r=22+Math.random()*68*w,g=bx.createRadialGradient(px*innerWidth+ox,py*innerHeight+oy,0,px*innerWidth+ox,py*innerHeight+oy,r);g.addColorStop(0,`rgba(18,17,15,${.065+w*.105})`);g.addColorStop(1,'rgba(18,17,15,0)');bx.fillStyle=g;bx.fillRect(px*innerWidth+ox-r,py*innerHeight+oy-r,r*2,r*2)}})}rebuild();addEventListener('resize',rebuild);
+      function seed(px,py,n=30){for(let i=0;i<n;i++){const q=Math.random(),rel=q<.13?.9:q<.48?.5:.14;dots.push({x:px,y:py,vx:(Math.random()-.5)*1.4,vy:(Math.random()-.5)*1.4,r:12+rel*48+Math.random()*24,a:.012+rel*.16,l:420+rel*280})}}
+      pts.forEach(([x,y,w])=>seed(innerWidth*x,innerHeight*y,8+Math.round(w*20)));
+      let mouse={x:-999,y:-999},dwell,clearPos=null;
+      c.onpointermove=e=>{mouse={x:e.clientX,y:e.clientY};clearPos=null;parent.postMessage({type:'ink-motion',strength:.5},'*')};
+      addEventListener('message',e=>{const m=e.data;if(!m)return;if(m.type==='pointer-motion'){mouse={x:m.x*innerWidth,y:m.y*innerHeight}}if(m.type==='artifact-focus'){const x=m.x*innerWidth,y=m.y*innerHeight;for(const p of dots){const dx=p.x-x,dy=p.y-y,d=Math.hypot(dx,dy)||1;if(d<190){p.vx+=dx/d*4.8;p.vy+=dy/d*4.8}}clearPos={x,y,cardX:x+(m.x>.68?-90:90)}}if(m.type==='artifact-blur')clearPos=null});
+      (function loop(){x.clearRect(0,0,c.width,c.height);x.drawImage(base,0,0);for(let i=dots.length-1;i>=0;i--){const p=dots[i],dx=p.x-mouse.x,dy=p.y-mouse.y,dist=Math.hypot(dx,dy)||1;if(dist<150){p.vx+=dx/dist*.045;p.vy+=dy/dist*.045}p.vx+=Math.sin(p.y*.005)*.008;p.vy+=Math.cos(p.x*.006)*.008;p.x+=p.vx;p.y+=p.vy;p.l--;const g=x.createRadialGradient(p.x,p.y,0,p.x,p.y,p.r);g.addColorStop(0,`rgba(25,24,22,${p.a*1.35})`);g.addColorStop(1,'rgba(25,24,22,0)');x.fillStyle=g;x.beginPath();x.arc(p.x,p.y,p.r,0,7);x.fill();if(p.l<0)dots.splice(i,1)}if(clearPos){const g=x.createRadialGradient(clearPos.cardX,clearPos.y,0,clearPos.cardX,clearPos.y,145);g.addColorStop(0,'rgba(239,234,224,1)');g.addColorStop(.58,'rgba(239,234,224,.96)');g.addColorStop(1,'rgba(239,234,224,0)');x.fillStyle=g;x.fillRect(clearPos.cardX-155,clearPos.y-155,310,310)}requestAnimationFrame(loop)})()
+    }, 700);
+  </script>
+</body>
+</html>
