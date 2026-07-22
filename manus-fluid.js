@@ -12,17 +12,20 @@
 const config = {
   SIM_RES: 256,            // 速度場の解像度
   DYE_RES: 1280,           // 染料場の解像度(長辺)
-  PRESSURE_ITER: 28,
-  // 速度衰減：留一點持續力道讓墨團翻捲鼓起，
-  // 但不會像以前那樣一直流竄拉出細絲。
-  VEL_DISSIPATION: 0.22,
+  // 反覆次數降低一些以換取更流暢的畫面（OBS 錄製時尤其吃緊），
+  // 對壓力場收斂的影響在視覺上幾乎看不出來。
+  PRESSURE_ITER: 20,
+  // 速度衰減調低，讓墨團能維持更久的高速捲動，
+  // 在水缸內流動更快、更持續，呈現夢幻的高速漂色效果。
+  VEL_DISSIPATION: 0.12,
   // 墨場要慢慢淡出，不然幾十顆泡泡的顏色一直疊加在同一塊畫面上，
   // 混久了色相會平均成灰濁的髒色。淡出後舊墨先讓開，新墨色才乾淨。
   DYE_DISSIPATION: 0.05,
-  // 保留一點捲曲，讓墨團邊緣會翻捲鼓起，而不是死板的圓形。
-  CURL: 4.5,
+  // 捲曲力道提高，墨團邊緣翻捲得更明顯、更有流動感。
+  CURL: 7.5,
   SPLAT_RADIUS: 0.0026,
-  SPLAT_FORCE: 5200,
+  // 注入速度提高，讓墨水一入水就以更高速度竄流。
+  SPLAT_FORCE: 7800,
 };
 
 const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)').matches;
@@ -49,7 +52,9 @@ function inkAbsorption(c, strength) {
 /* ── レンダラ ── */
 const renderer = new THREE.WebGLRenderer({ antialias: false, alpha: false, depth: false, stencil: false });
 renderer.setSize(innerWidth, innerHeight);
-renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+// 上限從 2 降到 1.5：這段濃墨顯示 shader 是逐像素運算，
+// 像素數隨 pixelRatio 平方增加，錄影時(OBS 額外佔用 GPU)特別容易掉幀。
+renderer.setPixelRatio(Math.min(devicePixelRatio, 1.5));
 renderer.autoClear = false;
 document.body.appendChild(renderer.domElement);
 
@@ -312,26 +317,6 @@ const displayMat = prog(/* glsl */`
   uniform vec3 uPaper;
   uniform float uTime;
 
-  float hash(vec2 p){ return fract(sin(dot(p,vec2(127.1,311.7)))*43758.5453); }
-  float noise(vec2 p){
-    vec2 i=floor(p), f=fract(p);
-    f=f*f*(3.0-2.0*f);
-    return mix(mix(hash(i),hash(i+vec2(1,0)),f.x),
-               mix(hash(i+vec2(0,1)),hash(i+vec2(1,1)),f.x),f.y);
-  }
-
-  vec2 rotUv(vec2 p, float a){
-    float c = cos(a), s = sin(a);
-    return vec2(p.x * c - p.y * s, p.x * s + p.y * c);
-  }
-  // 兩層不同頻率、不同旋轉角度的雜訊疊在一起，
-  // 打散單層 value noise 常見的方格狀規律感，看起來更像有機的顆粒。
-  float grainNoise(vec2 uv){
-    vec2 a = rotUv(uv + vec2(3.7, 1.3), 0.6) * 34.0;
-    vec2 b = rotUv(uv + vec2(9.1, 4.4), -1.1) * 57.0;
-    return noise(a) * 0.6 + noise(b) * 0.4;
-  }
-
   // 把墨量轉成一個 0~1 的「厚度」高度場，之後用鄰近高度差算出假法向量來打光，
   // 讓螢幕看起來像有厚度的水缸、墨水本身是有立體明暗的，而不是一片平面色塊。
   float inkHeight(vec2 uv){
@@ -413,23 +398,6 @@ const displayMat = prog(/* glsl */`
     gy += (hT2 - hB2) * 2.4;
     float curvature2 = hC * 4.0 - (hL2 + hR2 + hT2 + hB2);
 
-    /*
-      染料場本身的解析度沒辦法自然長出花椰菜那種細碎顆粒，
-      這裡用固定頻率的雜訊當作額外的「假高度場」去擾動法向量
-      （而不是直接疊加在亮度上——那樣看起來只會像雜訊顆粒，
-      不會像立體圓潤的小凸起），讓每個小凸起還是有自己一致的
-      亮面／暗面，只是密度比真實的流體模擬細很多。
-    */
-    float grainStep = 0.008;
-    float ngC = grainNoise(vUv);
-    float ngL = grainNoise(vUv - vec2(grainStep, 0.0));
-    float ngR = grainNoise(vUv + vec2(grainStep, 0.0));
-    float ngB = grainNoise(vUv - vec2(0.0, grainStep));
-    float ngT = grainNoise(vUv + vec2(0.0, grainStep));
-    float curvatureGrain = ngC * 4.0 - (ngL + ngR + ngB + ngT);
-    gx += (ngR - ngL) * 1.6;
-    gy += (ngT - ngB) * 1.6;
-
     vec3 normal = normalize(vec3(-gx, -gy, 1.0));
 
     vec3 lightDir = normalize(vec3(-0.35, 0.62, 0.7));
@@ -438,15 +406,14 @@ const displayMat = prog(/* glsl */`
     float diffuse = dot(normal, lightDir) * 0.5 + 0.5;
     float spec = pow(max(dot(normal, halfDir), 0.0), 10.0);
 
-    // 遮蔽感：三個尺度的凹凸疊上顆粒雜訊造成的假凹凸。
-    // 底線拉高，凹陷處只會偏暗、不會整個壓成黑點——
-    // 之前壓到接近全黑，看起來像髒污的黑斑，而不是雲霧的陰影。
+    // 遮蔽感：三個尺度的凹凸疊出柔和的立體感。
+    // 底線拉得更高、係數壓低，凹陷處只會微微偏暗，
+    // 不會壓成深色斑塊、看起來像皺褶或髒污。
     float occlusion = clamp(
-      curvature0 * 2.2 + curvature * 2.0 + curvature2 * 1.5 + curvatureGrain * 1.0,
+      curvature0 * 1.1 + curvature * 1.0 + curvature2 * 0.8,
       -1.0, 1.0
     );
-    // 整體再調亮一點：底線、係數都提高
-    float shade = clamp(0.75 + diffuse * 0.25 + occlusion * 0.55, 0.48, 1.75);
+    float shade = clamp(0.88 + diffuse * 0.25 + occlusion * 0.22, 0.72, 1.65);
     vec3 lit = pigment * shade + vec3(spec) * 0.3 * alpha;
 
     // 用不透明度混合而不是直接疊加發光，讓顏料看起來像蓋在背景上的
@@ -596,8 +563,9 @@ addEventListener('message', e => {
     const radiusMul = 0.85 + size * 14;
 
     // 先形成濃厚核心，再堆疊幾團柔和的雲塊，變成一坨蓬鬆的雲霧，
-    // 而不是噴射流線或旋轉甩出的細絲。
-    dropInk(x, y, color, 0.5 * force, radiusMul);
+    // 而不是噴射流線或旋轉甩出的細絲。墨量整體調高，讓每次破裂
+    // 注入的墨更多、更明顯。
+    dropInk(x, y, color, 0.85 * force, radiusMul);
 
     // 第一拍：幾團雲塊緊貼著核心堆疊，速度很慢，讓它們黏在一起而不是飛濺出去。
     const puffCount = 5;
@@ -607,7 +575,7 @@ addEventListener('message', e => {
       const px = Math.max(0.01, Math.min(0.99, x + Math.cos(puffAngle) * puffDistance));
       const py = Math.max(0.01, Math.min(0.99, y + Math.sin(puffAngle) * puffDistance));
       const variant = color.clone().lerp(new THREE.Color('#ffffff'), Math.random() * 0.12);
-      splatDye(px, py, inkAbsorption(variant, 0.13 + Math.random() * 0.12), 0.68 + Math.random() * 0.5);
+      splatDye(px, py, inkAbsorption(variant, 0.22 + Math.random() * 0.18), 0.68 + Math.random() * 0.5);
       splatVelocity(
         px,
         py,
@@ -626,7 +594,7 @@ addEventListener('message', e => {
         const px = Math.max(0.01, Math.min(0.99, x + Math.cos(angle) * distance));
         const py = Math.max(0.01, Math.min(0.99, y + Math.sin(angle) * distance));
         const variant = color.clone().lerp(new THREE.Color('#ffffff'), Math.random() * 0.2);
-        const inkAmount = 0.06 + Math.random() * 0.09;
+        const inkAmount = 0.1 + Math.random() * 0.14;
         const petalSize = 0.7 + Math.random() * 1.05 + size * 5;
 
         splatDye(px, py, inkAbsorption(variant, inkAmount), petalSize);
@@ -756,15 +724,16 @@ function autoUpdate(now, dt) {
       + Math.random() * (reducedMotion ? 700 : recentlyActive ? 420 : 360);
   }
 
-  // 弱い"水流"で全体をゆっくり巡らせる
+  // 持續攪動整缸墨水，讓它保持高速流動——力道加大、間隔縮短，
+  // 才不會只在破裂瞬間快，其餘時間又慢下來。
   nextStir -= dt * 1000;
   if (!reducedMotion && nextStir <= 0) {
     const t = now * 0.00012;
     const cx = 0.5 + Math.sin(t * 1.7) * 0.3;
     const cy = 0.5 + Math.cos(t * 1.1) * 0.3;
     const a = t * 6.0 + Math.random() * 1.5;
-    splatVelocity(cx, cy, Math.cos(a) * 130, Math.sin(a) * 130, 14);
-    nextStir = 520 + Math.random() * 620;
+    splatVelocity(cx, cy, Math.cos(a) * 260, Math.sin(a) * 260, 14);
+    nextStir = 220 + Math.random() * 280;
   }
 }
 

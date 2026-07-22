@@ -90,7 +90,7 @@ const eggAloneDuration = 5; // 單獨顯示幾秒後自己也破裂
 let eggRuptureTriggered = false;
 
 // 想調整「ㄅ級分」泡泡的大小，改這個數字就好
-const eggFormationRadius = 68;
+const eggFormationRadius = 140;
 const eggToneMarkRadius = eggFormationRadius * 0.55; // 聲調符號本身比較小，泡泡也跟著縮小
 // ˊ 要疊在「ㄧ」右邊、稍微偏上，模擬聲調符號標在字母右上角的樣子
 const eggToneMarkOffsetX = eggFormationRadius * 0.75;
@@ -212,7 +212,6 @@ class Ball {
     this.ruptured = false;
     this.ruptureAge = 0;
     this.inkSent = false;
-    this.crackAngle = random(0, Math.PI * 2);
     this.ruptureAt = Infinity;
 
     // 「ㄅ級分」彩蛋泡泡：不會被排進破裂序列，會用 eggOffsetX/Y 維持隊形
@@ -418,8 +417,11 @@ class Ball {
 
       每個接觸點都只會影響附近的輪廓，
       所以一顆泡泡可以同時被多顆泡泡擠壓。
+
+      控制點數量依半徑縮放：小泡泡輪廓細節本來就不明顯，
+      畫面滿版時小泡泡數量又最多，沒必要花一樣多的運算。
     */
-    const pointCount = 64;
+    const pointCount = Math.max(24, Math.min(64, Math.round(this.radius * 0.5)));
     const points = [];
 
     for (
@@ -541,8 +543,12 @@ class Ball {
       讓裡面多一點顏色變化，同時保持柔和、不搶過泡泡本身的顏色。
 
       沿用同一條擠壓過的輪廓路徑，所以彩虹只會蓋在泡泡形狀內。
+
+      小泡泡上這層彩虹幾乎看不出來，卻要建立一次 conic gradient
+      （這是所有漸層類型中最耗運算的一種），畫面上泡泡一多、
+      特別是 OBS 錄製同時佔用 GPU 時就容易卡頓，所以半徑太小就跳過。
     */
-    if (!this.ruptured) {
+    if (!this.ruptured && this.radius > 40) {
       const swirlAngle =
         this.rotation +
         performance.now() * 0.00015;
@@ -636,25 +642,6 @@ class Ball {
       ctx.fill();
     }
 
-    if (!this.ruptured) {
-      const warning = Math.min(1, this.stress / this.ruptureThreshold);
-      if (warning > 0.72) {
-        const alpha = (warning - 0.72) / 0.28;
-        const a = this.crackAngle;
-        ctx.save();
-        ctx.globalCompositeOperation = "screen";
-        ctx.globalAlpha = alpha * 0.68;
-        ctx.strokeStyle = "rgba(255,255,255,0.92)";
-        ctx.lineWidth = Math.max(0.8, this.radius * 0.018);
-        ctx.beginPath();
-        ctx.moveTo(Math.cos(a) * this.radius * 0.18, Math.sin(a) * this.radius * 0.18);
-        ctx.lineTo(Math.cos(a) * this.radius * 0.43, Math.sin(a) * this.radius * 0.43);
-        ctx.lineTo(Math.cos(a + 0.25) * this.radius * 0.68, Math.sin(a + 0.25) * this.radius * 0.68);
-        ctx.stroke();
-        ctx.restore();
-      }
-    }
-
     /*
       先保留原本柔軟泡泡外形，
       再把注音放進泡泡內部。
@@ -676,12 +663,6 @@ class Ball {
 
     ctx.fillStyle =
       "rgba(255, 255, 255, 0.72)";
-
-    ctx.shadowColor =
-      "rgba(255, 255, 255, 0.35)";
-
-    ctx.shadowBlur =
-      this.radius * 0.12;
 
     ctx.fillText(
       this.symbol,
@@ -875,7 +856,7 @@ function getProjectedFillRatio() {
 function trySpawnEggFormation() {
   if (eggSpawned) return;
 
-  const colSpacing = eggFormationRadius * 3.6;
+  const colSpacing = eggFormationRadius * 4.4;
   const rowSpacing = eggFormationRadius * 3.1;
 
   const offsets = eggFormationLayout.map(slot => ({
