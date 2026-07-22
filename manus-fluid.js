@@ -562,12 +562,11 @@ addEventListener('message', e => {
     const force = Math.max(0.5, Math.min(1.35, Number(m.pressure) || 0.72));
     const radiusMul = 0.85 + size * 14;
 
-    // 先形成濃厚核心，再堆疊幾團柔和的雲塊，變成一坨蓬鬆的雲霧，
-    // 而不是噴射流線或旋轉甩出的細絲。墨量整體調高，讓每次破裂
-    // 注入的墨更多、更明顯。
+    // 先形成濃厚核心，再堆疊幾團雲塊往外炸開。墨量整體調高，
+    // 讓每次破裂注入的墨更多、更明顯。
     dropInk(x, y, color, 0.85 * force, radiusMul);
 
-    // 第一拍：幾團雲塊緊貼著核心堆疊，速度很慢，讓它們黏在一起而不是飛濺出去。
+    // 第一拍：幾團雲塊帶著明顯的爆裂衝力往外噴，而不是黏在核心旁邊。
     const puffCount = 5;
     for (let j = 0; j < puffCount; j++) {
       const puffAngle = j / puffCount * Math.PI * 2 + Math.random() * 0.4;
@@ -579,13 +578,14 @@ addEventListener('message', e => {
       splatVelocity(
         px,
         py,
-        Math.cos(puffAngle) * (12 + Math.random() * 20) * force,
-        Math.sin(puffAngle) * (12 + Math.random() * 20) * force - 6,
+        Math.cos(puffAngle) * (150 + Math.random() * 180) * force,
+        Math.sin(puffAngle) * (150 + Math.random() * 180) * force - 30,
         1.0 + Math.random() * 0.7
       );
     }
 
-    // 第二拍：陸續補上更多柔和雲塊，只用緩慢上浮的速度，不再切向旋轉甩出捲曲細絲。
+    // 第二拍：陸續補上更多雲塊，同樣朝外炸開，只是延遲縮短、
+    // 讓整批噴發在很短時間內完成，看起來像一次爆裂而不是慢慢滲開。
     const softCount = Math.round(3 + size * 14);
     for (let i = 0; i < softCount; i++) {
       setTimeout(() => {
@@ -602,11 +602,11 @@ addEventListener('message', e => {
         splatVelocity(
           px,
           py,
-          (Math.random() - 0.5) * 16 * force,
-          -6 - Math.random() * 14 * force,
+          Math.cos(angle) * (110 + Math.random() * 160) * force,
+          Math.sin(angle) * (110 + Math.random() * 160) * force - 20,
           1.3 + Math.random() * 1.2
         );
-      }, i * 55 + Math.random() * 130);
+      }, i * 12 + Math.random() * 30);
     }
     lastInteraction = performance.now();
     return;

@@ -51,8 +51,8 @@ let stopped = false;
 
 // 先把整個畫面填到很密，再允許任何泡泡破裂。
 const denseHoldDuration = 0.5; // 畫面密集維持這麼久後，才會觸發破裂序列（數字越小，越快開始破裂）。
-const burstSequenceDuration = 2; // 破裂序列總長度，越長越慢慢破裂。
-let denseHoldTimer = 0; // 畫面密集維持計時器，累積時間到達 denseHoldDuration 後，才會觸發破裂序列。
+const burstSequenceDuration = 5; // 破裂序列總長度，越長越慢慢破裂。
+let denseHoldTimer = 2; // 畫面密集維持計時器，累積時間到達 denseHoldDuration 後，才會觸發破裂序列。
 let burstArmed = false;
 let burstSequenceTime = 0; // 破裂序列已經開始後，累積計時用。
 
@@ -70,6 +70,11 @@ const maxFailedAttempts = 20; // 連續嘗試生成失敗超過這個數量，�
 */
 const eggBalls = [];
 let eggSpawned = false;
+// 群體置中基準，讓稍後才冒出來的讚泡泡能對齊同一套座標系統（見 trySpawnThumbsUpBubble）。
+let eggGroupAvgDx = 0;
+let eggGroupAvgDy = 0;
+// 讚的手勢泡泡是否已經冒出來（畫面只剩「ㄅ級分」時才會觸發一次）。
+let thumbsUpSpawned = false;
 
 /*
   其他泡泡陸續破裂時，「ㄅ級分」會跟著慢慢變大：
@@ -107,6 +112,15 @@ const eggFormationLayout = [
   { symbol: "ㄣ", col: 2, row: 1, radius: eggFormationRadius }
 ];
 
+// 排版用共用間距，「ㄅ級分」本體與稍後才冒出的讚泡泡都靠這兩個值定位，
+// 才能維持同一套座標系統。
+const eggColSpacing = eggFormationRadius * 4.4;
+const eggRowSpacing = eggFormationRadius * 3.1;
+
+// 讚的手勢泡泡：不在初始排版裡，等其他泡泡都破完、只剩「ㄅ級分」時才冒出來
+// （見 trySpawnThumbsUpBubble）。col 3 = 分再往右一欄，row 0.5 = ㄈ與ㄣ中間高度。
+const thumbsUpSlot = { symbol: "👍", col: 3, row: 0.5, radius: eggFormationRadius };
+
 const colors = [
   "#A99BEF", // 霧紫
   "#C7B8F5", // 淡薰衣草
@@ -117,6 +131,25 @@ const colors = [
   "#D4C5E8", // 淡紫灰
   "#E8D6C1"  // 奶茶色
 ];
+
+/*
+  泡泡顏色改用「洗牌牌堆」發放，而不是每次都獨立隨機挑一個。
+  獨立隨機在次數不夠多時常常某幾色連續抽中、某幾色很少出現，
+  最後這些顏色的墨水流到水缸裡時比例就會不均勻。
+  洗牌牌堆保證每連續 8 顆泡泡一定每種顏色各出現一次，
+  最終所有顏色送進水缸的墨水量會非常接近平均。
+*/
+let colorBag = [];
+function nextBallColor() {
+  if (colorBag.length === 0) {
+    colorBag = [...colors];
+    for (let i = colorBag.length - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1));
+      [colorBag[i], colorBag[j]] = [colorBag[j], colorBag[i]];
+    }
+  }
+  return colorBag.pop();
+}
 
 const bopomofo = [
   "ㄅ", "ㄆ", "ㄇ", "ㄈ",
@@ -198,7 +231,7 @@ class Ball {
     this.floatPhase = random(0, Math.PI * 2);
     this.floatFrequency = random(0.55, 0.95); 
 
-    this.color = colors[Math.floor(Math.random() * colors.length)];
+    this.color = nextBallColor();
     // 每顆泡泡在原本顏色上加一點隨機色相偏移，讓每顆都稍微不一樣，
     // 不會整批看起來一模一樣（送到墨水層的顏色還是用原本的 this.color）。
     this.displayColor = jitterHue(this.color, random(-16, 16));
@@ -255,8 +288,16 @@ class Ball {
     if (!this.inkSent && this.ruptureAge > 0.075) this.sendInk();
     return;
   }
-  // Ease-out quart：快速膨脹後逐漸減速，抵達尺寸時速度自然歸零。
-  if (this.growthAge < this.growthDuration) {
+  // 「ㄅ級分」核心六顆一開始就直接是滿版大小（維持原本效果）；
+  // 其餘泡泡（含稍後才冒出的讚的手勢泡泡）都走由小變大的成長動畫。
+  const finalRadius = this.isEasterEgg
+    ? this.targetRadius * (1 + eggGrowthBoost)
+    : this.targetRadius;
+
+  if (this.isEasterEgg && !this.growFromSmall) {
+    this.radius = finalRadius;
+  } else if (this.growthAge < this.growthDuration) {
+    // Ease-out quart：快速膨脹後逐漸減速，抵達尺寸時速度自然歸零。
     this.growthAge = Math.min(
       this.growthDuration,
       this.growthAge + deltaTime
@@ -264,14 +305,9 @@ class Ball {
 
     const progress = this.growthAge / this.growthDuration;
     const eased = 1 - Math.pow(1 - progress, 4);
-    this.radius = 1 + (this.targetRadius - 1) * eased;
+    this.radius = 1 + (finalRadius - 1) * eased;
   } else {
-    this.radius = this.targetRadius;
-  }
-
-  // 其他泡泡逐漸破裂時，「ㄅ級分」跟著慢慢放大
-  if (this.isEasterEgg) {
-    this.radius = this.targetRadius * (1 + eggGrowthBoost);
+    this.radius = finalRadius;
   }
 
   /*
@@ -287,8 +323,11 @@ class Ball {
   const personalX = Math.sin(time * this.floatFrequency + this.floatPhase) * 1.6;
   const personalY = Math.cos(time * this.floatFrequency * 0.73 + this.floatPhase) * 1.15;
 
-  this.x += (sharedX + personalX) * deltaTime;
-  this.y += (sharedY + personalY) * deltaTime;
+  // 「ㄅ級分」漂浮幅度加大，讓這組彩蛋泡泡在畫面上飄動得更明顯。
+  const floatAmplitude = this.isEasterEgg ? 2.6 : 1;
+
+  this.x += (sharedX + personalX) * floatAmplitude * deltaTime;
+  this.y += (sharedY + personalY) * floatAmplitude * deltaTime;
 
   // 接觸左側
   if (this.x - this.radius < 0) {
@@ -856,13 +895,10 @@ function getProjectedFillRatio() {
 function trySpawnEggFormation() {
   if (eggSpawned) return;
 
-  const colSpacing = eggFormationRadius * 4.4;
-  const rowSpacing = eggFormationRadius * 3.1;
-
   const offsets = eggFormationLayout.map(slot => ({
     ...slot,
-    dx: slot.col * colSpacing + (slot.offsetX || 0),
-    dy: slot.row * rowSpacing + (slot.offsetY || 0)
+    dx: slot.col * eggColSpacing + (slot.offsetX || 0),
+    dy: slot.row * eggRowSpacing + (slot.offsetY || 0)
   }));
 
   // 群體中心（六個位置的平均），把它對齊到視窗正中央，
@@ -870,6 +906,11 @@ function trySpawnEggFormation() {
   // 之後靠這個位移量維持隊形一起漂浮。
   const avgDx = offsets.reduce((sum, o) => sum + o.dx, 0) / offsets.length;
   const avgDy = offsets.reduce((sum, o) => sum + o.dy, 0) / offsets.length;
+
+  // 記住這個中心基準，讓稍後才冒出來的讚泡泡也能算出同一套座標系統下
+  // 相對於群體中心的位移量，跟其餘六顆用同一個基準對齊。
+  eggGroupAvgDx = avgDx;
+  eggGroupAvgDy = avgDy;
 
   const anchorX = width / 2 - avgDx;
   const anchorY = height / 2 - avgDy;
@@ -892,21 +933,72 @@ function trySpawnEggFormation() {
   eggSpawned = true;
 }
 
+/*
+  讚的手勢泡泡：等畫面上除了「ㄅ級分」以外的泡泡都破完、
+  只剩這組彩蛋單獨顯示時，才在「分」的右邊冒出來。
+  用跟其他六顆一樣的座標基準（eggGroupAvgDx/Y）算出相對於
+  群體中心的位移量，之後才能跟著 applyEggCohesion 一起維持隊形。
+*/
+function trySpawnThumbsUpBubble() {
+  if (thumbsUpSpawned) return;
+
+  const activeEggBalls = eggBalls.filter(ball => !ball.ruptured);
+  if (activeEggBalls.length === 0) return;
+
+  let centerX = 0;
+  let centerY = 0;
+  for (const ball of activeEggBalls) {
+    centerX += ball.x;
+    centerY += ball.y;
+  }
+  centerX /= activeEggBalls.length;
+  centerY /= activeEggBalls.length;
+
+  const dx = thumbsUpSlot.col * eggColSpacing;
+  const dy = thumbsUpSlot.row * eggRowSpacing;
+
+  const ball = new Ball(
+    centerX + (dx - eggGroupAvgDx),
+    centerY + (dy - eggGroupAvgDy),
+    thumbsUpSlot.radius
+  );
+  ball.symbol = thumbsUpSlot.symbol;
+  ball.isEasterEgg = true;
+  ball.eggOffsetX = dx - eggGroupAvgDx;
+  ball.eggOffsetY = dy - eggGroupAvgDy;
+  // 跟核心六顆不同，讚的手勢泡泡要像一般泡泡一樣由小變大冒出來。
+  ball.growFromSmall = true;
+  // 這顆是後來才加入的衛星泡泡，只能跟著群體中心走，
+  // 不能拿去平均進中心點——不然它偏右的位移量會把中心一起拖著往右跑
+  // （中心每幀往它偏移量的方向修正一點，越修正越往右，導致整組不斷右移）。
+  ball.excludeFromEggCenter = true;
+
+  balls.push(ball);
+  eggBalls.push(ball);
+
+  thumbsUpSpawned = true;
+}
+
 // 讓彩蛋泡泡群緩緩靠向彼此，維持隊形一起漂浮
 function applyEggCohesion(deltaTime) {
   const activeEggBalls = eggBalls.filter(ball => !ball.ruptured);
   if (activeEggBalls.length < 2) return;
 
+  // 群體中心只由原本的核心成員決定，後來才加入的衛星泡泡（如讚的手勢）
+  // 不參與計算，避免它的位移量把中心一起拖走。
+  const anchorBalls = activeEggBalls.filter(ball => !ball.excludeFromEggCenter);
+  const centerSource = anchorBalls.length > 0 ? anchorBalls : activeEggBalls;
+
   let centerX = 0;
   let centerY = 0;
 
-  for (const ball of activeEggBalls) {
+  for (const ball of centerSource) {
     centerX += ball.x;
     centerY += ball.y;
   }
 
-  centerX /= activeEggBalls.length;
-  centerY /= activeEggBalls.length;
+  centerX /= centerSource.length;
+  centerY /= centerSource.length;
 
   const pull = Math.min(1, deltaTime * 1.2);
 
@@ -939,6 +1031,9 @@ function updateEggLifecycle(deltaTime) {
 
     if (!eggRuptureTriggered) {
       if (nonEggAliveCount === 0) {
+        // 畫面上除了「ㄅ級分」以外的泡泡都破完的那一刻，讚的手勢泡泡才冒出來。
+        if (!thumbsUpSpawned) trySpawnThumbsUpBubble();
+
         eggAloneTimer += deltaTime;
 
         if (eggAloneTimer >= eggAloneDuration) {
@@ -984,11 +1079,11 @@ function spawnBall() {
  let targetRadius;
 
 if (fillRatio < 0.72) {
-  targetRadius = random(112, 312); // 前段：畫面還空曠時生成的大泡泡
+  targetRadius = random(95, 265); // 前段：畫面還空曠時生成的大泡泡
 } else if (fillRatio < 1.05) {
-  targetRadius = random(64, 184); // 中段：畫面漸滿，改生成中型泡泡
+  targetRadius = random(54, 156); // 中段：畫面漸滿，改生成中型泡泡
 } else {
-  targetRadius = random(28, 96); // 後段：畫面快滿，只塞得下小泡泡
+  targetRadius = random(24, 82); // 後段：畫面快滿，只塞得下小泡泡
 }
 
   const position =
