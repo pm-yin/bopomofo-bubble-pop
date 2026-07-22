@@ -199,6 +199,9 @@ class Ball {
     this.floatFrequency = random(0.55, 0.95); 
 
     this.color = colors[Math.floor(Math.random() * colors.length)];
+    // 每顆泡泡在原本顏色上加一點隨機色相偏移，讓每顆都稍微不一樣，
+    // 不會整批看起來一模一樣（送到墨水層的顏色還是用原本的 this.color）。
+    this.displayColor = jitterHue(this.color, random(-16, 16));
 
     // 一顆泡泡可以同時被多顆泡泡擠壓
     this.contacts = [];
@@ -406,9 +409,9 @@ class Ball {
     */
     gradient.addColorStop(0, "rgba(255,255,255,0.3)");
     gradient.addColorStop(0.12, "rgba(255,255,255,0.12)");
-    gradient.addColorStop(0.30, hexToRgba(this.color, 0.4));
-    gradient.addColorStop(0.72, hexToRgba(this.color, 0.3));
-    gradient.addColorStop(1, hexToRgba(this.color, 0.62));
+    gradient.addColorStop(0.30, hexToRgba(this.displayColor, 0.4));
+    gradient.addColorStop(0.72, hexToRgba(this.displayColor, 0.3));
+    gradient.addColorStop(1, hexToRgba(this.displayColor, 0.62));
 
     /*
       使用大量控制點建立泡泡輪廓。
@@ -574,7 +577,7 @@ class Ball {
     rimGradient.addColorStop(0, "rgba(126,238,255,0.62)");
     rimGradient.addColorStop(0.32, "rgba(255,255,255,0.52)");
     rimGradient.addColorStop(0.62, "rgba(255,126,224,0.48)");
-    rimGradient.addColorStop(1, hexToRgba(this.color, 0.56));
+    rimGradient.addColorStop(1, hexToRgba(this.displayColor, 0.56));
     ctx.strokeStyle = rimGradient;
     ctx.lineWidth = Math.max(1, this.radius * 0.032);
     ctx.stroke();
@@ -744,6 +747,50 @@ function hexToRgba(hex, alpha) {
   const g = (value >> 8) & 255;
   const b = value & 255;
   return `rgba(${r}, ${g}, ${b}, ${alpha})`;
+}
+
+// 把 hex 顏色的色相偏移幾度，回傳新的 hex 顏色（飽和度、亮度不變）
+function jitterHue(hex, degrees) {
+  const value = parseInt(hex.slice(1), 16);
+  const r = ((value >> 16) & 255) / 255;
+  const g = ((value >> 8) & 255) / 255;
+  const b = (value & 255) / 255;
+
+  const max = Math.max(r, g, b);
+  const min = Math.min(r, g, b);
+  const lightness = (max + min) / 2;
+  const delta = max - min;
+
+  let hue = 0;
+  let saturation = 0;
+
+  if (delta > 0.0001) {
+    saturation = delta / (1 - Math.abs(2 * lightness - 1));
+
+    if (max === r) hue = ((g - b) / delta) % 6;
+    else if (max === g) hue = (b - r) / delta + 2;
+    else hue = (r - g) / delta + 4;
+
+    hue *= 60;
+    if (hue < 0) hue += 360;
+  }
+
+  hue = (hue + degrees + 360) % 360;
+
+  const c = (1 - Math.abs(2 * lightness - 1)) * saturation;
+  const x = c * (1 - Math.abs((hue / 60) % 2 - 1));
+  const m = lightness - c / 2;
+
+  let rr, gg, bb;
+  if (hue < 60) { rr = c; gg = x; bb = 0; }
+  else if (hue < 120) { rr = x; gg = c; bb = 0; }
+  else if (hue < 180) { rr = 0; gg = c; bb = x; }
+  else if (hue < 240) { rr = 0; gg = x; bb = c; }
+  else if (hue < 300) { rr = x; gg = 0; bb = c; }
+  else { rr = c; gg = 0; bb = x; }
+
+  const toHex = (value) => Math.round((value + m) * 255).toString(16).padStart(2, "0");
+  return `#${toHex(rr)}${toHex(gg)}${toHex(bb)}`;
 }
 
 // 尋找相對空曠的生成位置
@@ -956,11 +1003,11 @@ function spawnBall() {
  let targetRadius;
 
 if (fillRatio < 0.72) {
-  targetRadius = random(56, 156); // 前段：畫面還空曠時生成的大泡泡
+  targetRadius = random(112, 312); // 前段：畫面還空曠時生成的大泡泡
 } else if (fillRatio < 1.05) {
-  targetRadius = random(32, 92); // 中段：畫面漸滿，改生成中型泡泡
+  targetRadius = random(64, 184); // 中段：畫面漸滿，改生成中型泡泡
 } else {
-  targetRadius = random(14, 48); // 後段：畫面快滿，只塞得下小泡泡
+  targetRadius = random(28, 96); // 後段：畫面快滿，只塞得下小泡泡
 }
 
   const position =

@@ -1,0 +1,20 @@
+# 套件
+node_modules/
+
+# 建置檔
+dist/
+build/
+
+# 私密設定
+.env
+.env.local
+
+# 系統檔
+.DS_Store
+Thumbs.db
+
+# 大型錄影與壓縮檔
+*.mp4
+*.mov
+*.mkv
+*.zip

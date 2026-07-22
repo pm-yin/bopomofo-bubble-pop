@@ -13,14 +13,14 @@ const config = {
   SIM_RES: 256,            // 速度場の解像度
   DYE_RES: 1280,           // 染料場の解像度(長辺)
   PRESSURE_ITER: 28,
-  // 速度衰減加快，墨團堆好形狀後流動就儘快靜止，
-  // 不會一直被殘留的流場繼續拉扯成捲曲細絲。
-  VEL_DISSIPATION: 0.55,
+  // 速度衰減：留一點持續力道讓墨團翻捲鼓起，
+  // 但不會像以前那樣一直流竄拉出細絲。
+  VEL_DISSIPATION: 0.22,
   // 墨場要慢慢淡出，不然幾十顆泡泡的顏色一直疊加在同一塊畫面上，
   // 混久了色相會平均成灰濁的髒色。淡出後舊墨先讓開，新墨色才乾淨。
   DYE_DISSIPATION: 0.05,
-  // 降低捲曲擾動，墨團才不會被扯成細絲，維持圓潤堆疊的雲朵感。
-  CURL: 1.5,
+  // 保留一點捲曲，讓墨團邊緣會翻捲鼓起，而不是死板的圓形。
+  CURL: 4.5,
   SPLAT_RADIUS: 0.0026,
   SPLAT_FORCE: 5200,
 };
@@ -320,6 +320,18 @@ const displayMat = prog(/* glsl */`
                mix(hash(i+vec2(0,1)),hash(i+vec2(1,1)),f.x),f.y);
   }
 
+  vec2 rotUv(vec2 p, float a){
+    float c = cos(a), s = sin(a);
+    return vec2(p.x * c - p.y * s, p.x * s + p.y * c);
+  }
+  // 兩層不同頻率、不同旋轉角度的雜訊疊在一起，
+  // 打散單層 value noise 常見的方格狀規律感，看起來更像有機的顆粒。
+  float grainNoise(vec2 uv){
+    vec2 a = rotUv(uv + vec2(3.7, 1.3), 0.6) * 34.0;
+    vec2 b = rotUv(uv + vec2(9.1, 4.4), -1.1) * 57.0;
+    return noise(a) * 0.6 + noise(b) * 0.4;
+  }
+
   // 把墨量轉成一個 0~1 的「厚度」高度場，之後用鄰近高度差算出假法向量來打光，
   // 讓螢幕看起來像有厚度的水缸、墨水本身是有立體明暗的，而不是一片平面色塊。
   float inkHeight(vec2 uv){
@@ -329,11 +341,6 @@ const displayMat = prog(/* glsl */`
   }
 
   void main(){
-    // 和紙の繊維ノイズ
-    float fiber = noise(vUv * 420.0) * 0.028
-                + noise(vUv * 180.0) * 0.022
-                + noise(vUv * 60.0)  * 0.018;
-
     // 染料場轉成顏色。濃度越高越往白色混，模擬濃稠、不透光的粉彩墨霧，
     // 而不是黑底上的霓虹發光線條。
     vec3 dye = texture2D(uDye, vUv).rgb;
@@ -341,15 +348,20 @@ const displayMat = prog(/* glsl */`
     float dyeFloor = min(dye.r, min(dye.g, dye.b));
     float dyeChroma = max(0.0, dyePeak - dyeFloor);
     vec3 dyeHue = dyeChroma > 0.0001 ? (dye - vec3(dyeFloor)) / dyeChroma : vec3(0.0);
-    float intensity = (1.0 - exp(-dyePeak * 2.4)) * 0.98;
+    float intensity = (1.0 - exp(-dyePeak * 4.2)) * 0.98;
     // 先正規化色相再計算亮度，墨量增加不會把 RGB 三色一起推成白色。
     float saturationGuard = smoothstep(0.025, 0.22, dyeChroma / max(dyePeak, 0.0001));
     // 指數調低讓色相更快到滿彩度，彩度看起來更足。
     vec3 satColor = pow(clamp(dyeHue, 0.0, 1.0), vec3(0.55)) * saturationGuard;
-    // 白色混合比例降低、起點延後——只有真的很濃的核心才明顯偏白，
-    // 大部分區域保留鮮明色彩，不會整片被沖淡。
-    float pastelMix = smoothstep(0.15, 0.75, intensity) * 0.42;
-    vec3 core = mix(satColor, vec3(1.0), pastelMix) * intensity;
+    // 白色混合比例——參考影片的墨色是深沉飽和的濃墨，
+    // 但整體要再亮一點，所以起點提早、比例也拉高一些。
+    float pastelMix = smoothstep(0.2, 0.85, intensity) * 0.34;
+    // 顏料本身的顏色，跟「這裡有多濃/多不透明」分開處理——
+    // 真正的煙霧不管濃淡，煙本身的顏色都差不多，只是薄的地方比較透。
+    vec3 pigment = mix(satColor, vec3(1.0), pastelMix);
+    // 不透明度用比較窄的區間快速從透明變不透光，
+    // 而不是像極光那樣一路半透明地淡入黑色背景。
+    float alpha = smoothstep(0.03, 0.3, intensity);
 
     // 周圍取樣形成柔和光暈，使捲曲墨緣更立體、顏色更豐富。
     vec2 glowStep = uTexel * 5.0;
@@ -364,52 +376,84 @@ const displayMat = prog(/* glsl */`
     vec3 glow = pow(clamp(nearbyHue, 0.0, 1.0), vec3(0.9))
       * (1.0 - exp(-nearbyPeak * 0.9));
 
-    float presence = clamp(max(core.r, max(core.g, core.b)), 0.0, 1.0);
-
     /*
-      立體明暗：像積雲那樣，凹陷處（雲塊跟雲塊交界的縫隙）變暗、
-      凸起處（每一團雲塊的頂部）變亮，做出蓬鬆堆疊的體積遮蔽感，
-      而不是單純方向光那種光滑漸層。
+      立體明暗：像影片參考那樣一坨坨緊密堆疊的花椰菜狀濃墨，
+      凹陷（顆粒與顆粒的縫隙）要壓得很暗、凸起（每顆顆粒的頂端）
+      要頂得很亮，對比拉得比雲朵更強烈、顆粒也要更密集細碎。
     */
     float hC = inkHeight(vUv);
 
-    // 細緻皺褶（小尺度表面起伏）
-    vec2 bumpStep = uTexel * 5.0;
+    // 微尺度（最密集的顆粒感，花椰菜表面那種細碎凹凸）
+    vec2 bumpStep0 = uTexel * 1.6;
+    float hL0 = inkHeight(vUv - vec2(bumpStep0.x, 0.0));
+    float hR0 = inkHeight(vUv + vec2(bumpStep0.x, 0.0));
+    float hB0 = inkHeight(vUv - vec2(0.0, bumpStep0.y));
+    float hT0 = inkHeight(vUv + vec2(0.0, bumpStep0.y));
+    float gx = (hR0 - hL0) * 2.2;
+    float gy = (hT0 - hB0) * 2.2;
+    float curvature0 = hC * 4.0 - (hL0 + hR0 + hT0 + hB0);
+
+    // 細緻皺褶（中尺度顆粒團塊）
+    vec2 bumpStep = uTexel * 6.0;
     float hL = inkHeight(vUv - vec2(bumpStep.x, 0.0));
     float hR = inkHeight(vUv + vec2(bumpStep.x, 0.0));
     float hB = inkHeight(vUv - vec2(0.0, bumpStep.y));
     float hT = inkHeight(vUv + vec2(0.0, bumpStep.y));
-    float gx = (hR - hL) * 3.0;
-    float gy = (hT - hB) * 3.0;
-    // 用中心與四周鄰居的高度差算「凹凸曲率」：中心比周圍高＝凸起／
-    // 比周圍低＝凹陷，這就是雲朵堆疊時縫隙變暗、頂部變亮的關鍵。
+    gx += (hR - hL) * 2.6;
+    gy += (hT - hB) * 2.6;
     float curvature = hC * 4.0 - (hL + hR + hT + hB);
 
-    // 大尺度渾圓感（整片雲塊本身的堆疊弧度），這是主要的體積感來源
-    vec2 bumpStep2 = uTexel * 26.0;
+    // 大尺度渾圓感（整坨墨團本身的堆疊弧度）
+    vec2 bumpStep2 = uTexel * 20.0;
     float hL2 = inkHeight(vUv - vec2(bumpStep2.x, 0.0));
     float hR2 = inkHeight(vUv + vec2(bumpStep2.x, 0.0));
     float hB2 = inkHeight(vUv - vec2(0.0, bumpStep2.y));
     float hT2 = inkHeight(vUv + vec2(0.0, bumpStep2.y));
-    gx += (hR2 - hL2) * 3.0;
-    gy += (hT2 - hB2) * 3.0;
+    gx += (hR2 - hL2) * 2.4;
+    gy += (hT2 - hB2) * 2.4;
     float curvature2 = hC * 4.0 - (hL2 + hR2 + hT2 + hB2);
+
+    /*
+      染料場本身的解析度沒辦法自然長出花椰菜那種細碎顆粒，
+      這裡用固定頻率的雜訊當作額外的「假高度場」去擾動法向量
+      （而不是直接疊加在亮度上——那樣看起來只會像雜訊顆粒，
+      不會像立體圓潤的小凸起），讓每個小凸起還是有自己一致的
+      亮面／暗面，只是密度比真實的流體模擬細很多。
+    */
+    float grainStep = 0.008;
+    float ngC = grainNoise(vUv);
+    float ngL = grainNoise(vUv - vec2(grainStep, 0.0));
+    float ngR = grainNoise(vUv + vec2(grainStep, 0.0));
+    float ngB = grainNoise(vUv - vec2(0.0, grainStep));
+    float ngT = grainNoise(vUv + vec2(0.0, grainStep));
+    float curvatureGrain = ngC * 4.0 - (ngL + ngR + ngB + ngT);
+    gx += (ngR - ngL) * 1.6;
+    gy += (ngT - ngB) * 1.6;
 
     vec3 normal = normalize(vec3(-gx, -gy, 1.0));
 
-    vec3 lightDir = normalize(vec3(-0.35, 0.6, 0.82));
+    vec3 lightDir = normalize(vec3(-0.35, 0.62, 0.7));
     vec3 halfDir = normalize(lightDir + vec3(0.0, 0.0, 1.0));
 
     float diffuse = dot(normal, lightDir) * 0.5 + 0.5;
-    float spec = pow(max(dot(normal, halfDir), 0.0), 5.0);
+    float spec = pow(max(dot(normal, halfDir), 0.0), 10.0);
 
-    // 遮蔽感：凹陷處大幅壓暗、凸起處適度提亮，模擬雲朵堆疊的厚實感
-    float occlusion = clamp(curvature * 2.6 + curvature2 * 1.8, -1.0, 1.0);
-    float shade = clamp(0.62 + diffuse * 0.28 + occlusion * 0.6, 0.18, 1.55);
-    vec3 lit = core * shade + vec3(spec) * 0.14 * presence;
+    // 遮蔽感：三個尺度的凹凸疊上顆粒雜訊造成的假凹凸。
+    // 底線拉高，凹陷處只會偏暗、不會整個壓成黑點——
+    // 之前壓到接近全黑，看起來像髒污的黑斑，而不是雲霧的陰影。
+    float occlusion = clamp(
+      curvature0 * 2.2 + curvature * 2.0 + curvature2 * 1.5 + curvatureGrain * 1.0,
+      -1.0, 1.0
+    );
+    // 整體再調亮一點：底線、係數都提高
+    float shade = clamp(0.75 + diffuse * 0.25 + occlusion * 0.55, 0.48, 1.75);
+    vec3 lit = pigment * shade + vec3(spec) * 0.3 * alpha;
 
-    vec3 col = uPaper + lit * 0.92 + glow * 0.05;
-    col += fiber * presence * 0.055;
+    // 用不透明度混合而不是直接疊加發光，讓顏料看起來像蓋在背景上的
+    // 實體霧氣，而不是像極光那樣半透明地融進黑色背景裡。
+    vec3 col = mix(uPaper, lit, alpha);
+    // 邊緣一點點柔光暈，只在還沒完全不透光的過渡帶加一點，模擬霧氣邊緣的擴散感。
+    col += glow * 0.03 * (1.0 - alpha);
 
     // 端の暗み(和紙の縁)
     vec2 uv2 = vUv * (1.0 - vUv.yx);
