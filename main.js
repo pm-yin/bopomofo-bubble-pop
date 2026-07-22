@@ -59,6 +59,54 @@ let burstSequenceTime = 0; // 破裂序列已經開始後，累積計時用。
 let failedSpawnAttempts = 0;
 const maxFailedAttempts = 20; // 連續嘗試生成失敗超過這個數量，就停止生成新泡泡。
 
+/*
+  彩蛋：故意在畫面上生成「ㄅ級分」六顆泡泡
+  （ㄅ／級=ㄐㄧˊ／分=ㄈㄣ，由左至右三欄排列）。
+
+  這六顆泡泡不會被排進全場破裂順序，其他泡泡全部破完後，
+  畫面照理說會整個空掉——但這六顆會留下來，彼此輕輕吸引、
+  一起緩慢漂浮，同時維持三欄直式注音的相對位置，
+  所以最後畫面上會剩下這組還看得出結構的「ㄅ級分」。
+*/
+const eggBalls = [];
+let eggSpawned = false;
+
+/*
+  其他泡泡陸續破裂時，「ㄅ級分」會跟著慢慢變大：
+  totalNonEggAtArm 記錄破裂序列開始那一刻還有多少非彩蛋泡泡，
+  每一幀用「已經破掉的比例」算出目前的放大倍率 eggGrowthBoost，
+  全部破完時（比例=1）放大倍率就到最大 eggMaxGrowthBoost。
+*/
+let totalNonEggAtArm = 0;
+let eggGrowthBoost = 0;
+const eggMaxGrowthBoost = 0.5; // 最多放大到 1.5 倍
+
+/*
+  等其他泡泡都破完、只剩「ㄅ級分」單獨顯示一段時間後，
+  這 6 顆也會破裂、化成彩色墨水（跟其他泡泡一樣送到 GPU 墨水層）。
+*/
+let eggAloneTimer = 0;
+const eggAloneDuration = 5; // 單獨顯示幾秒後自己也破裂
+let eggRuptureTriggered = false;
+
+// 想調整「ㄅ級分」泡泡的大小，改這個數字就好
+const eggFormationRadius = 68;
+const eggToneMarkRadius = eggFormationRadius * 0.55; // 聲調符號本身比較小，泡泡也跟著縮小
+// ˊ 要疊在「ㄧ」右邊、稍微偏上，模擬聲調符號標在字母右上角的樣子
+const eggToneMarkOffsetX = eggFormationRadius * 0.75;
+const eggToneMarkOffsetY = -eggFormationRadius * 0.55;
+const eggFormationLayout = [
+  { symbol: "ㄅ", col: 0, row: 0, radius: eggFormationRadius },
+  { symbol: "ㄐ", col: 1, row: 0, radius: eggFormationRadius },
+  { symbol: "ㄧ", col: 1, row: 1, radius: eggFormationRadius },
+  {
+    symbol: "ˊ", col: 1, row: 1, radius: eggToneMarkRadius,
+    offsetX: eggToneMarkOffsetX, offsetY: eggToneMarkOffsetY
+  },
+  { symbol: "ㄈ", col: 2, row: 0, radius: eggFormationRadius },
+  { symbol: "ㄣ", col: 2, row: 1, radius: eggFormationRadius }
+];
+
 const colors = [
   "#A99BEF", // 霧紫
   "#C7B8F5", // 淡薰衣草
@@ -81,6 +129,7 @@ const bopomofo = [
   "ㄚ", "ㄛ", "ㄜ", "ㄝ",
   "ㄞ", "ㄟ", "ㄠ", "ㄡ",
   "ㄢ", "ㄣ", "ㄤ", "ㄥ", "ㄦ"
+  ,"ˊ", "ˇ", "ˋ", "˙"
 ];
 
 function random(min, max) {
@@ -163,6 +212,11 @@ class Ball {
     this.crackAngle = random(0, Math.PI * 2);
     this.ruptureAt = Infinity;
 
+    // 「ㄅ級分」彩蛋泡泡：不會被排進破裂序列，會用 eggOffsetX/Y 維持隊形
+    this.isEasterEgg = false;
+    this.eggOffsetX = 0;
+    this.eggOffsetY = 0;
+
     // 每顆泡泡的柔軟度稍微不同
     this.softness = random(0.9, 1.12);
 
@@ -213,16 +267,23 @@ class Ball {
     this.radius = this.targetRadius;
   }
 
+  // 其他泡泡逐漸破裂時，「ㄅ級分」跟著慢慢放大
+  if (this.isEasterEgg) {
+    this.radius = this.targetRadius * (1 + eggGrowthBoost);
+  }
+
   /*
     使用共享的緩慢水流場。
     鄰近泡泡會往相似方向漂，因此黏住後會整群移動，
     碰撞約束仍會把它們維持在一起。
+
+    想調整飄動幅度就改這幾個振幅數字。
   */
   const time = performance.now() * 0.001;
-  const sharedX = Math.sin(time * 0.38 + this.y * 0.0042) * 5.1;
-  const sharedY = Math.cos(time * 0.31 + this.x * 0.0035) * 4.15 - 0.42;
-  const personalX = Math.sin(time * this.floatFrequency + this.floatPhase) * 0.75;
-  const personalY = Math.cos(time * this.floatFrequency * 0.73 + this.floatPhase) * 0.5;
+  const sharedX = Math.sin(time * 0.38 + this.y * 0.0042) * 9.2;
+  const sharedY = Math.cos(time * 0.31 + this.x * 0.0035) * 7.6 - 0.76;
+  const personalX = Math.sin(time * this.floatFrequency + this.floatPhase) * 1.6;
+  const personalY = Math.cos(time * this.floatFrequency * 0.73 + this.floatPhase) * 1.15;
 
   this.x += (sharedX + personalX) * deltaTime;
   this.y += (sharedY + personalY) * deltaTime;
@@ -271,6 +332,12 @@ class Ball {
   updateStress(deltaTime) {
     if (this.ruptured) return;
     this.pressure = this.contacts.reduce((sum, contact) => sum + contact.amount, 0);
+
+    // 彩蛋泡泡永遠不會破裂，也不需要累積破裂警告的裂痕效果。
+    if (this.isEasterEgg) {
+      this.stress = Math.max(0, this.stress - deltaTime * 0.7);
+      return;
+    }
 
     // 畫面尚未達到整體高密度時，只記錄壓力，不累積破裂值。
     if (!burstArmed) {
@@ -628,8 +695,9 @@ class Ball {
 
 function armBurstSequence() {
   // 當下受壓越重的泡泡越早破；其餘平均分散在整段演出時間內。
+  // 彩蛋泡泡不排進來，維持 ruptureAt = Infinity，永遠不會被排到破裂。
   const waiting = balls
-    .filter(ball => !ball.ruptured)
+    .filter(ball => !ball.ruptured && !ball.isEasterEgg)
     .map(ball => {
       ball.pressure = ball.contacts.reduce((sum, contact) => sum + contact.amount, 0);
       return ball;
@@ -645,6 +713,9 @@ function armBurstSequence() {
       progress * burstSequenceDuration + wave + random(-0.2, 0.28)
     );
   });
+
+  // 記錄這一刻還有多少非彩蛋泡泡，用來算「ㄅ級分」隨破裂進度放大的比例
+  totalNonEggAtArm = waiting.length;
 }
 
 function darkenColor(hex, amount) {
@@ -747,6 +818,112 @@ function getProjectedFillRatio() {
   );
 }
 
+/*
+  生成「ㄅ級分」彩蛋泡泡群。
+
+  位置固定算在目前視窗的正中央（width/height 的一半），
+  不是隨機找空位——每次重新整理都會在畫面正中央出現，
+  跟其他泡泡若剛好疊到，交給既有的碰撞系統自然推開即可。
+*/
+function trySpawnEggFormation() {
+  if (eggSpawned) return;
+
+  const colSpacing = eggFormationRadius * 3.6;
+  const rowSpacing = eggFormationRadius * 3.1;
+
+  const offsets = eggFormationLayout.map(slot => ({
+    ...slot,
+    dx: slot.col * colSpacing + (slot.offsetX || 0),
+    dy: slot.row * rowSpacing + (slot.offsetY || 0)
+  }));
+
+  // 群體中心（六個位置的平均），把它對齊到視窗正中央，
+  // 每顆泡泡再記住自己相對於中心的位置，
+  // 之後靠這個位移量維持隊形一起漂浮。
+  const avgDx = offsets.reduce((sum, o) => sum + o.dx, 0) / offsets.length;
+  const avgDy = offsets.reduce((sum, o) => sum + o.dy, 0) / offsets.length;
+
+  const anchorX = width / 2 - avgDx;
+  const anchorY = height / 2 - avgDy;
+
+  for (const offset of offsets) {
+    const ball = new Ball(
+      anchorX + offset.dx,
+      anchorY + offset.dy,
+      offset.radius
+    );
+    ball.symbol = offset.symbol;
+    ball.isEasterEgg = true;
+    ball.eggOffsetX = offset.dx - avgDx;
+    ball.eggOffsetY = offset.dy - avgDy;
+
+    balls.push(ball);
+    eggBalls.push(ball);
+  }
+
+  eggSpawned = true;
+}
+
+// 讓彩蛋泡泡群緩緩靠向彼此，維持隊形一起漂浮
+function applyEggCohesion(deltaTime) {
+  const activeEggBalls = eggBalls.filter(ball => !ball.ruptured);
+  if (activeEggBalls.length < 2) return;
+
+  let centerX = 0;
+  let centerY = 0;
+
+  for (const ball of activeEggBalls) {
+    centerX += ball.x;
+    centerY += ball.y;
+  }
+
+  centerX /= activeEggBalls.length;
+  centerY /= activeEggBalls.length;
+
+  const pull = Math.min(1, deltaTime * 1.2);
+
+  for (const ball of activeEggBalls) {
+    const targetX = centerX + ball.eggOffsetX;
+    const targetY = centerY + ball.eggOffsetY;
+    ball.x += (targetX - ball.x) * pull;
+    ball.y += (targetY - ball.y) * pull;
+  }
+}
+
+/*
+  更新「ㄅ級分」隨破裂進度的放大倍率，以及全場都破完後的
+  單獨顯示計時——顯示滿 eggAloneDuration 秒後，這 6 顆也跟著破裂。
+*/
+function updateEggLifecycle(deltaTime) {
+  if (!eggSpawned) return;
+
+  if (burstArmed && totalNonEggAtArm > 0) {
+    const nonEggAliveCount = balls.filter(
+      ball => !ball.isEasterEgg && !ball.ruptured
+    ).length;
+
+    const poppedFraction = Math.max(
+      0,
+      Math.min(1, 1 - nonEggAliveCount / totalNonEggAtArm)
+    );
+
+    eggGrowthBoost = poppedFraction * eggMaxGrowthBoost;
+
+    if (!eggRuptureTriggered) {
+      if (nonEggAliveCount === 0) {
+        eggAloneTimer += deltaTime;
+
+        if (eggAloneTimer >= eggAloneDuration) {
+          for (const ball of eggBalls) ball.rupture();
+          eggRuptureTriggered = true;
+        }
+      } else {
+        eggAloneTimer = 0;
+      }
+    }
+  }
+}
+
 function spawnBall() {
   if (stopped) return;
 
@@ -768,15 +945,22 @@ function spawnBall() {
     return;
   }
 
-  // 每顆泡泡的最終大小隨機
+  /*
+    ==========================================
+    泡泡大小在這裡調整！
+    每個階段是 random(最小半徑, 最大半徑)，單位是 px。
+    畫面越滿（fillRatio 越高），後面生成的泡泡會刻意變小，
+    這樣才能繼續往空隙裡塞，不會太早停止生成。
+    ==========================================
+  */
  let targetRadius;
 
 if (fillRatio < 0.72) {
-  targetRadius = random(28, 78);
+  targetRadius = random(56, 156); // 前段：畫面還空曠時生成的大泡泡
 } else if (fillRatio < 1.05) {
-  targetRadius = random(16, 46);
+  targetRadius = random(32, 92); // 中段：畫面漸滿，改生成中型泡泡
 } else {
-  targetRadius = random(7, 24);
+  targetRadius = random(14, 48); // 後段：畫面快滿，只塞得下小泡泡
 }
 
   const position =
@@ -1046,6 +1230,11 @@ function animate(currentTime) {
     spawnTimer = 0;
   }
 
+  // 畫面上已經有一些泡泡後，找機會偷偷生成「ㄅ級分」彩蛋泡泡群
+  if (!eggSpawned && !stopped && balls.length >= 5) {
+    trySpawnEggFormation();
+  }
+
   /*
     每一幀先清除舊接觸點，
     再根據目前碰撞重新計算形狀。
@@ -1056,6 +1245,7 @@ function animate(currentTime) {
   }
 
   solveCollisions();
+  applyEggCohesion(deltaTime);
   keepBallsInsideScreen();
 
   /*
@@ -1090,6 +1280,8 @@ function animate(currentTime) {
 }
 
   if (burstArmed) burstSequenceTime += deltaTime;
+
+  updateEggLifecycle(deltaTime);
 
   for (const ball of balls) ball.updateStress(deltaTime);
 

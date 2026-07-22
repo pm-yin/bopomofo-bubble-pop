@@ -13,9 +13,14 @@ const config = {
   SIM_RES: 256,            // 速度場の解像度
   DYE_RES: 1280,           // 染料場の解像度(長辺)
   PRESSURE_ITER: 28,
-  VEL_DISSIPATION: 0.12,   // 彩墨保持較久的柔慢流動
-  DYE_DISSIPATION: 0.0,    // 墨場本身恆久存在，互動後由基準墨場負責復位
-  CURL: 22,                // 增加雲霧般捲曲的墨緣
+  // 速度衰減加快，墨團堆好形狀後流動就儘快靜止，
+  // 不會一直被殘留的流場繼續拉扯成捲曲細絲。
+  VEL_DISSIPATION: 0.55,
+  // 墨場要慢慢淡出，不然幾十顆泡泡的顏色一直疊加在同一塊畫面上，
+  // 混久了色相會平均成灰濁的髒色。淡出後舊墨先讓開，新墨色才乾淨。
+  DYE_DISSIPATION: 0.05,
+  // 降低捲曲擾動，墨團才不會被扯成細絲，維持圓潤堆疊的雲朵感。
+  CURL: 1.5,
   SPLAT_RADIUS: 0.0026,
   SPLAT_FORCE: 5200,
 };
@@ -156,7 +161,8 @@ const dyeSplatMat = prog(/* glsl */`
 
     vec3 oldHue = oldPeak > 0.0001 ? current / oldPeak : vec3(0.0);
     vec3 newHue = newPeak > 0.0001 ? incoming / newPeak : oldHue;
-    float hueMix = clamp(newPeak / (oldPeak + newPeak + 0.0001) * 0.72, 0.0, 0.68);
+    // 新墨要蓋掉舊墨色相多一點，不然顏色一直折衷混合、越疊越灰濁。
+    float hueMix = clamp(newPeak / (oldPeak + newPeak + 0.0001) * 0.95, 0.0, 0.92);
     vec3 mixedHue = mix(oldHue, newHue, hueMix);
     float mixedAmount = min(1.7, oldPeak + newPeak * 0.32);
 
@@ -314,25 +320,39 @@ const displayMat = prog(/* glsl */`
                mix(hash(i+vec2(0,1)),hash(i+vec2(1,1)),f.x),f.y);
   }
 
+  // 把墨量轉成一個 0~1 的「厚度」高度場，之後用鄰近高度差算出假法向量來打光，
+  // 讓螢幕看起來像有厚度的水缸、墨水本身是有立體明暗的，而不是一片平面色塊。
+  float inkHeight(vec2 uv){
+    vec3 d = texture2D(uDye, uv).rgb;
+    float peak = max(d.r, max(d.g, d.b));
+    return 1.0 - exp(-peak * 1.7);
+  }
+
   void main(){
     // 和紙の繊維ノイズ
     float fiber = noise(vUv * 420.0) * 0.028
                 + noise(vUv * 180.0) * 0.022
                 + noise(vUv * 60.0)  * 0.018;
 
-    // 染料場直接轉成黑底發光色。指數曝光可保留濃淡，同時避免超亮截斷。
+    // 染料場轉成顏色。濃度越高越往白色混，模擬濃稠、不透光的粉彩墨霧，
+    // 而不是黑底上的霓虹發光線條。
     vec3 dye = texture2D(uDye, vUv).rgb;
     float dyePeak = max(dye.r, max(dye.g, dye.b));
     float dyeFloor = min(dye.r, min(dye.g, dye.b));
     float dyeChroma = max(0.0, dyePeak - dyeFloor);
     vec3 dyeHue = dyeChroma > 0.0001 ? (dye - vec3(dyeFloor)) / dyeChroma : vec3(0.0);
-    float intensity = (1.0 - exp(-dyePeak * 1.7)) * 0.96;
+    float intensity = (1.0 - exp(-dyePeak * 2.4)) * 0.98;
     // 先正規化色相再計算亮度，墨量增加不會把 RGB 三色一起推成白色。
     float saturationGuard = smoothstep(0.025, 0.22, dyeChroma / max(dyePeak, 0.0001));
-    vec3 core = pow(clamp(dyeHue, 0.0, 1.0), vec3(0.72)) * intensity * saturationGuard;
+    // 指數調低讓色相更快到滿彩度，彩度看起來更足。
+    vec3 satColor = pow(clamp(dyeHue, 0.0, 1.0), vec3(0.55)) * saturationGuard;
+    // 白色混合比例降低、起點延後——只有真的很濃的核心才明顯偏白，
+    // 大部分區域保留鮮明色彩，不會整片被沖淡。
+    float pastelMix = smoothstep(0.15, 0.75, intensity) * 0.42;
+    vec3 core = mix(satColor, vec3(1.0), pastelMix) * intensity;
 
     // 周圍取樣形成柔和光暈，使捲曲墨緣更立體、顏色更豐富。
-    vec2 glowStep = uTexel * 4.0;
+    vec2 glowStep = uTexel * 5.0;
     vec3 nearby = (
       texture2D(uDye, vUv + vec2(glowStep.x, 0.0)).rgb +
       texture2D(uDye, vUv - vec2(glowStep.x, 0.0)).rgb +
@@ -341,11 +361,54 @@ const displayMat = prog(/* glsl */`
     ) * 0.25;
     float nearbyPeak = max(nearby.r, max(nearby.g, nearby.b));
     vec3 nearbyHue = nearbyPeak > 0.0001 ? nearby / nearbyPeak : vec3(0.0);
-    vec3 glow = pow(clamp(nearbyHue, 0.0, 1.0), vec3(0.78))
+    vec3 glow = pow(clamp(nearbyHue, 0.0, 1.0), vec3(0.9))
       * (1.0 - exp(-nearbyPeak * 0.9));
 
     float presence = clamp(max(core.r, max(core.g, core.b)), 0.0, 1.0);
-    vec3 col = uPaper + core * 0.92 + glow * 0.07;
+
+    /*
+      立體明暗：像積雲那樣，凹陷處（雲塊跟雲塊交界的縫隙）變暗、
+      凸起處（每一團雲塊的頂部）變亮，做出蓬鬆堆疊的體積遮蔽感，
+      而不是單純方向光那種光滑漸層。
+    */
+    float hC = inkHeight(vUv);
+
+    // 細緻皺褶（小尺度表面起伏）
+    vec2 bumpStep = uTexel * 5.0;
+    float hL = inkHeight(vUv - vec2(bumpStep.x, 0.0));
+    float hR = inkHeight(vUv + vec2(bumpStep.x, 0.0));
+    float hB = inkHeight(vUv - vec2(0.0, bumpStep.y));
+    float hT = inkHeight(vUv + vec2(0.0, bumpStep.y));
+    float gx = (hR - hL) * 3.0;
+    float gy = (hT - hB) * 3.0;
+    // 用中心與四周鄰居的高度差算「凹凸曲率」：中心比周圍高＝凸起／
+    // 比周圍低＝凹陷，這就是雲朵堆疊時縫隙變暗、頂部變亮的關鍵。
+    float curvature = hC * 4.0 - (hL + hR + hT + hB);
+
+    // 大尺度渾圓感（整片雲塊本身的堆疊弧度），這是主要的體積感來源
+    vec2 bumpStep2 = uTexel * 26.0;
+    float hL2 = inkHeight(vUv - vec2(bumpStep2.x, 0.0));
+    float hR2 = inkHeight(vUv + vec2(bumpStep2.x, 0.0));
+    float hB2 = inkHeight(vUv - vec2(0.0, bumpStep2.y));
+    float hT2 = inkHeight(vUv + vec2(0.0, bumpStep2.y));
+    gx += (hR2 - hL2) * 3.0;
+    gy += (hT2 - hB2) * 3.0;
+    float curvature2 = hC * 4.0 - (hL2 + hR2 + hT2 + hB2);
+
+    vec3 normal = normalize(vec3(-gx, -gy, 1.0));
+
+    vec3 lightDir = normalize(vec3(-0.35, 0.6, 0.82));
+    vec3 halfDir = normalize(lightDir + vec3(0.0, 0.0, 1.0));
+
+    float diffuse = dot(normal, lightDir) * 0.5 + 0.5;
+    float spec = pow(max(dot(normal, halfDir), 0.0), 5.0);
+
+    // 遮蔽感：凹陷處大幅壓暗、凸起處適度提亮，模擬雲朵堆疊的厚實感
+    float occlusion = clamp(curvature * 2.6 + curvature2 * 1.8, -1.0, 1.0);
+    float shade = clamp(0.62 + diffuse * 0.28 + occlusion * 0.6, 0.18, 1.55);
+    vec3 lit = core * shade + vec3(spec) * 0.14 * presence;
+
+    vec3 col = uPaper + lit * 0.92 + glow * 0.05;
     col += fiber * presence * 0.055;
 
     // 端の暗み(和紙の縁)
@@ -488,50 +551,50 @@ addEventListener('message', e => {
     const force = Math.max(0.5, Math.min(1.35, Number(m.pressure) || 0.72));
     const radiusMul = 0.85 + size * 14;
 
-    // 先形成濃厚核心，再於約一秒內長出多瓣緩慢翻捲的彩墨雲。
-    dropInk(x, y, color, 0.48 * force, radiusMul);
+    // 先形成濃厚核心，再堆疊幾團柔和的雲塊，變成一坨蓬鬆的雲霧，
+    // 而不是噴射流線或旋轉甩出的細絲。
+    dropInk(x, y, color, 0.5 * force, radiusMul);
 
-    // 第一拍：數道高彩度墨流向外噴射，形成真正的色彩爆炸。
-    const jetCount = 5;
-    for (let j = 0; j < jetCount; j++) {
-      const jetAngle = j / jetCount * Math.PI * 2 + Math.random() * 0.28;
-      const jetDistance = size * (0.18 + Math.random() * 0.35);
-      const jx = Math.max(0.01, Math.min(0.99, x + Math.cos(jetAngle) * jetDistance));
-      const jy = Math.max(0.01, Math.min(0.99, y + Math.sin(jetAngle) * jetDistance));
-      splatDye(jx, jy, inkAbsorption(color, 0.09 + Math.random() * 0.1), 0.48 + Math.random() * 0.72);
+    // 第一拍：幾團雲塊緊貼著核心堆疊，速度很慢，讓它們黏在一起而不是飛濺出去。
+    const puffCount = 5;
+    for (let j = 0; j < puffCount; j++) {
+      const puffAngle = j / puffCount * Math.PI * 2 + Math.random() * 0.4;
+      const puffDistance = size * (0.14 + Math.random() * 0.32);
+      const px = Math.max(0.01, Math.min(0.99, x + Math.cos(puffAngle) * puffDistance));
+      const py = Math.max(0.01, Math.min(0.99, y + Math.sin(puffAngle) * puffDistance));
+      const variant = color.clone().lerp(new THREE.Color('#ffffff'), Math.random() * 0.12);
+      splatDye(px, py, inkAbsorption(variant, 0.13 + Math.random() * 0.12), 0.68 + Math.random() * 0.5);
       splatVelocity(
-        jx,
-        jy,
-        Math.cos(jetAngle) * (150 + Math.random() * 190) * force,
-        Math.sin(jetAngle) * (150 + Math.random() * 190) * force,
-        0.8 + Math.random() * 1.2
+        px,
+        py,
+        Math.cos(puffAngle) * (12 + Math.random() * 20) * force,
+        Math.sin(puffAngle) * (12 + Math.random() * 20) * force - 6,
+        1.0 + Math.random() * 0.7
       );
     }
 
-    const plumeCount = Math.round(4 + size * 22);
-    for (let i = 0; i < plumeCount; i++) {
+    // 第二拍：陸續補上更多柔和雲塊，只用緩慢上浮的速度，不再切向旋轉甩出捲曲細絲。
+    const softCount = Math.round(3 + size * 14);
+    for (let i = 0; i < softCount; i++) {
       setTimeout(() => {
-        const angle = i / plumeCount * Math.PI * 2 + Math.random() * 0.5;
-        const distance = size * (0.12 + Math.random() * 0.72);
+        const angle = i / softCount * Math.PI * 2 + Math.random() * 0.6;
+        const distance = size * (0.2 + Math.random() * 0.8);
         const px = Math.max(0.01, Math.min(0.99, x + Math.cos(angle) * distance));
         const py = Math.max(0.01, Math.min(0.99, y + Math.sin(angle) * distance));
-        const variant = color.clone().lerp(new THREE.Color('#ffffff'), Math.random() * 0.1);
-        const inkAmount = 0.075 + Math.random() * 0.11;
-        const petalSize = 0.55 + Math.random() * 0.9 + size * 5;
+        const variant = color.clone().lerp(new THREE.Color('#ffffff'), Math.random() * 0.2);
+        const inkAmount = 0.06 + Math.random() * 0.09;
+        const petalSize = 0.7 + Math.random() * 1.05 + size * 5;
 
         splatDye(px, py, inkAbsorption(variant, inkAmount), petalSize);
 
-        // 速度以緩慢上浮與切向旋轉為主，不再像爆炸般射散。
-        const tangentX = -Math.sin(angle);
-        const tangentY = Math.cos(angle);
         splatVelocity(
           px,
           py,
-          tangentX * (28 + Math.random() * 62) * force + Math.cos(angle) * 18,
-          30 + tangentY * (18 + Math.random() * 48) * force,
-          1.2 + Math.random() * 1.8
+          (Math.random() - 0.5) * 16 * force,
+          -6 - Math.random() * 14 * force,
+          1.3 + Math.random() * 1.2
         );
-      }, i * 42 + Math.random() * 110);
+      }, i * 55 + Math.random() * 130);
     }
     lastInteraction = performance.now();
     return;
