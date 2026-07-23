@@ -121,6 +121,17 @@ const eggRowSpacing = eggFormationRadius * 3.1;
 // （見 trySpawnThumbsUpBubble）。col 3 = 分再往右一欄，row 0.5 = ㄈ與ㄣ中間高度。
 const thumbsUpSlot = { symbol: "👍", col: 3, row: 0.5, radius: eggFormationRadius };
 
+/*
+  「👍」這個 emoji 字元交給系統字型畫，不同作業系統（Windows／macOS／
+  Android…）內建的表情符號字型不一樣，畫出來的樣式（立體、扁平、線條風）
+  就會不一致。改成直接畫一張固定的圖（Microsoft Fluent Emoji 3D 版本），
+  不管在哪台電腦上都長一樣。
+*/
+const thumbsUpImage = new Image();
+thumbsUpImage.src = "./assets/thumbs-up-3d.png";
+let thumbsUpImageReady = false;
+thumbsUpImage.onload = () => { thumbsUpImageReady = true; };
+
 const colors = [
   "#A99BEF", // 霧紫
   "#C7B8F5", // 淡薰衣草
@@ -689,25 +700,35 @@ class Ball {
 
     ctx.rotate(this.rotation);
 
-    ctx.font = `
-      700
-      ${this.radius * 1.15}px
-      "Noto Sans TC",
-      "Microsoft JhengHei",
-      sans-serif
-    `;
+    if (this.symbol === thumbsUpSlot.symbol) {
+      // 用固定的圖片畫讚的手勢，避免不同作業系統的 emoji 字型長得不一樣。
+      if (thumbsUpImageReady) {
+        const size = this.radius * 1.3;
+        ctx.globalAlpha = 0.9;
+        ctx.drawImage(thumbsUpImage, -size / 2, -size / 2, size, size);
+        ctx.globalAlpha = 1;
+      }
+    } else {
+      ctx.font = `
+        700
+        ${this.radius * 1.15}px
+        "Noto Sans TC",
+        "Microsoft JhengHei",
+        sans-serif
+      `;
 
-    ctx.textAlign = "center";
-    ctx.textBaseline = "middle";
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
 
-    ctx.fillStyle =
-      "rgba(255, 255, 255, 0.72)";
+      ctx.fillStyle =
+        "rgba(255, 255, 255, 0.72)";
 
-    ctx.fillText(
-      this.symbol,
-      0,
-      this.radius * 0.04
-    );
+      ctx.fillText(
+        this.symbol,
+        0,
+        this.radius * 0.04
+      );
+    }
 
     ctx.restore();
 
